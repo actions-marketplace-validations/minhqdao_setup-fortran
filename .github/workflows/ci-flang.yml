@@ -76,7 +76,7 @@ jobs:
           - image: windows-2022
             toolchain: { compiler: flang, msystem: clang64 } # only latest version available from Pacman
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Restore dist-verify
         uses: nick-fields/retry@v4

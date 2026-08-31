@@ -26,7 +26,7 @@ jobs:
                     - { compiler: aocc, version: "4.1" }
 
         steps:
-            - uses: actions/checkout@v7
+            - uses: actions/checkout@v7.0.1
 
             - name: Restore dist-verify
               uses: nick-fields/retry@v4
