@@ -6,6 +6,7 @@ export const Compiler = {
   AOCC: "aocc",
   Flang: "flang",
   LFortran: "lfortran",
+  ArmFlang: "armflang",
 } as const;
 export type Compiler = (typeof Compiler)[keyof typeof Compiler];
 
@@ -29,14 +30,23 @@ export const Msystem = {
 } as const;
 export type Msystem = (typeof Msystem)[keyof typeof Msystem];
 
-export interface Target {
+export interface Inputs {
   compiler: Compiler;
   version: string;
   os: OS;
   osVersion: string;
   arch: Arch;
   msystem: Msystem;
+  cleanupDisk: boolean;
+  updateEnvironment: boolean;
 }
 
 export const LATEST = "latest" as const;
 export type Latest = typeof LATEST;
+
+export interface InstallationResult {
+  version: string;
+  fc: string;
+  cc: string;
+  cxx: string;
+}

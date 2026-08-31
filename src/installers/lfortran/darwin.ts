@@ -2,10 +2,17 @@ import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 import * as path from "path";
 import * as fs from "fs";
-import * as os from "os";
-import { Arch } from "../../types";
+import { Arch, OS, type InstallationResult } from "../../types";
 import { resolveVersion } from "../../resolve_version";
-import type { Target } from "../../types";
+import type { Inputs } from "../../types";
+import { miniforgeInstaller as resolveMiniforgeInstaller } from "../../miniforge";
+import { verifySha256 } from "../../verify_download";
+import {
+  createInstallerTempDir,
+  isReusableLFortranEnvironment,
+  lfortranEnvironment,
+  resetLFortranEnvironment,
+} from "../../lfortran_environment";
 
 // Make sure the versions are always in descending order. The first one will be
 // used as the default if no version was specified by the user.
@@ -18,6 +25,7 @@ import type { Target } from "../../types";
 //   - LATEST resolves to the first entry in the list.
 const SUPPORTED_VERSIONS = {
   [Arch.X64]: [
+    "0.64.0",
     "0.63.0",
     "0.62.0",
     "0.61.0",
@@ -27,6 +35,7 @@ const SUPPORTED_VERSIONS = {
     "0.57.0",
   ],
   [Arch.ARM64]: [
+    "0.64.0",
     "0.63.0",
     "0.62.0",
     "0.61.0",
@@ -37,81 +46,80 @@ const SUPPORTED_VERSIONS = {
   ],
 } as const satisfies Record<Arch, readonly string[]>;
 
-// Returns the conda arch string for a given runner arch.
-function condaArch(arch: Arch): string {
-  switch (arch) {
-    case Arch.X64:
-      return "x86_64";
-    case Arch.ARM64:
-      return "arm64";
+export async function installDarwin(
+  inputs: Inputs,
+): Promise<InstallationResult> {
+  const version = resolveVersion(inputs, SUPPORTED_VERSIONS);
+
+  core.info(`Installing LFortran ${version} on macOS (${inputs.arch})...`);
+
+  const environment = lfortranEnvironment(inputs, version);
+  const miniforge = resolveMiniforgeInstaller(OS.MacOS, inputs.arch);
+  if (await isReusableLFortranEnvironment(environment, version)) {
+    core.info(`Reusing LFortran ${version} from ${environment.envPrefix}.`);
+  } else {
+    resetLFortranEnvironment(environment);
+    const tempDir = createInstallerTempDir();
+    const miniforgeInstaller = path.join(tempDir, "miniforge.sh");
+    try {
+      await exec.exec("curl", [
+        "-fsSL",
+        "--retry",
+        "3",
+        "--retry-delay",
+        "15",
+        "-o",
+        miniforgeInstaller,
+        miniforge.url,
+      ]);
+      await verifySha256(miniforgeInstaller, miniforge.sha256);
+      await exec.exec("bash", [
+        miniforgeInstaller,
+        "-b",
+        "-p",
+        environment.miniforgePrefix,
+      ]);
+      await exec.exec(environment.conda, [
+        "create",
+        "-y",
+        "-p",
+        environment.envPrefix,
+        "-c",
+        "conda-forge",
+        "--strict-channel-priority",
+        `lfortran==${version}`,
+      ]);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   }
-}
 
-export async function installDarwin(target: Target): Promise<string> {
-  const version = resolveVersion(target, SUPPORTED_VERSIONS);
-
-  core.info(`Installing LFortran ${version} on macOS (${target.arch})...`);
-
-  // Install Miniforge into a dedicated prefix under the runner's temp dir to
-  // avoid interfering with any pre-existing conda installation on the runner.
-  const condaPrefix = path.join(os.tmpdir(), "lfortran-conda");
-  const miniforgeInstaller = path.join(os.tmpdir(), "miniforge.sh");
-  const arch = condaArch(target.arch);
-
-  const miniforgeUrl = `https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-MacOSX-${arch}.sh`;
-
-  core.info(`Downloading Miniforge from ${miniforgeUrl}...`);
-  await exec.exec("curl", [
-    "-fsSL",
-    "--retry",
-    "3",
-    "--retry-delay",
-    "15",
-    "-o",
-    miniforgeInstaller,
-    miniforgeUrl,
-  ]);
-
-  core.info(`Installing Miniforge to ${condaPrefix}...`);
-  await exec.exec("bash", [
-    miniforgeInstaller,
-    "-b", // batch mode, no interactive prompts
-    "-p",
-    condaPrefix,
-  ]);
-
-  const condaBin = path.join(condaPrefix, "bin", "conda");
-
-  await exec.exec(condaBin, ["config", "--set", "channel_priority", "strict"]);
-
-  core.info(`Installing lfortran==${version} from conda-forge...`);
-  await exec.exec(condaBin, [
-    "install",
-    "-y",
-    "-c",
-    "conda-forge",
-    `lfortran==${version}`,
-  ]);
-
-  const lfortranBinDir = path.join(condaPrefix, "bin");
-  const lfortranBin = path.join(lfortranBinDir, "lfortran");
-
-  if (!fs.existsSync(lfortranBin)) {
+  if (!fs.existsSync(environment.lfortran)) {
     throw new Error(
-      `lfortran binary not found at expected path: ${lfortranBin}`,
+      `lfortran binary not found at expected path: ${environment.lfortran}`,
     );
   }
 
-  core.info(`Found lfortran binary at: ${lfortranBin}`);
-  core.addPath(lfortranBinDir);
+  core.info(`Found lfortran binary at: ${environment.lfortran}`);
 
-  core.exportVariable("FC", "lfortran");
-  core.exportVariable("CC", "clang");
-  core.exportVariable("CXX", "clang++");
-  core.exportVariable("FPM_FC", "lfortran");
-  core.exportVariable("FPM_CC", "clang");
-  core.exportVariable("FPM_CXX", "clang++");
-  core.exportVariable("LFORTRAN_OMP_LIB_DIR", path.join(condaPrefix, "lib"));
+  // Fix rpath of lfortran binary to ensure it can find its shared libraries
+  // (like libxeus-zmq) when run outside of a conda environment.
+  const libDir = path.join(environment.envPrefix, "lib");
+  try {
+    await exec.exec("install_name_tool", [
+      "-add_rpath",
+      libDir,
+      environment.lfortran,
+    ]);
+  } catch (e) {
+    core.debug(`install_name_tool failed: ${String(e)}`);
+  }
+
+  core.addPath(environment.binDir);
+  core.exportVariable("LFORTRAN_OMP_LIB_DIR", libDir);
+  // As an additional safety measure, set DYLD_FALLBACK_LIBRARY_PATH.
+  // Note: we use fallback to avoid overriding system libraries if possible.
+  core.exportVariable("DYLD_FALLBACK_LIBRARY_PATH", libDir);
 
   // lfortran links against system libc++ on macOS; set SDKROOT so the linker
   // can find the right SDK headers when compiling generated C/C++ code.
@@ -130,19 +138,35 @@ export async function installDarwin(target: Target): Promise<string> {
     core.warning(`Could not determine SDKROOT via xcrun: ${error}`);
   }
 
-  const resolvedVersion = await resolveInstalledVersion(lfortranBin);
+  const resolvedVersion = await resolveInstalledVersion(
+    environment.conda,
+    environment.envPrefix,
+  );
   core.info(`LFortran ${resolvedVersion} installed successfully on macOS.`);
-  return resolvedVersion;
+  const result = {
+    version: resolvedVersion,
+    fc: environment.lfortran,
+    cc: "clang",
+    cxx: "clang++",
+  };
+  return result;
 }
 
-async function resolveInstalledVersion(binaryPath: string): Promise<string> {
+async function resolveInstalledVersion(
+  condaBin: string,
+  condaPrefix: string,
+): Promise<string> {
   let output = "";
-  await exec.exec(binaryPath, ["--version"], {
-    listeners: {
-      stdout: (data: Buffer) => {
-        output += data.toString();
+  await exec.exec(
+    condaBin,
+    ["run", "-p", condaPrefix, "lfortran", "--version"],
+    {
+      listeners: {
+        stdout: (data: Buffer) => {
+          output += data.toString();
+        },
       },
     },
-  });
+  );
   return output.trim();
 }

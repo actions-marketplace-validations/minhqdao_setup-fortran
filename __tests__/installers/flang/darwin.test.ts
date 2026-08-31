@@ -8,12 +8,13 @@ import {
   Compiler,
   OS,
   Msystem,
-  type Target,
+  type Inputs,
   LATEST,
 } from "../../../src/types";
 
 jest.mock("@actions/core");
 jest.mock("@actions/exec");
+jest.mock("../../../src/verify_download");
 jest.mock("@actions/tool-cache", () => ({
   find: jest.fn(),
   downloadTool: jest.fn(),
@@ -24,15 +25,24 @@ jest.mock("@actions/tool-cache", () => ({
 jest.mock("fs", () => ({
   ...jest.requireActual("fs"),
   existsSync: jest.fn(),
+  symlinkSync: jest.fn(),
 }));
 
 describe("installDarwin (Flang)", () => {
   beforeAll(() => {
-    global.fetch = jest.fn().mockResolvedValue({
+    global.fetch = jest.fn().mockImplementation(async (input: string | URL) => ({
       ok: true,
       status: 200,
-      json: async () => [{ tag_name: "llvmorg-19.1.7", prerelease: false }],
-    } as unknown as Response);
+      json: async () =>
+        String(input).includes("/releases?")
+          ? [{ tag_name: "llvmorg-19.1.7", prerelease: false }]
+          : {
+              assets: [{
+                name: "LLVM-19.1.7-macOS-X64.tar.xz",
+                digest: `sha256:${"a".repeat(64)}`,
+              }],
+            },
+    }) as unknown as Response);
   });
 
   afterEach(() => {
@@ -51,12 +61,14 @@ describe("installDarwin (Flang)", () => {
     typeof core.exportVariable
   >;
 
-  const baseTarget: Target = {
+  const baseInputs: Inputs = {
     compiler: Compiler.Flang,
     version: LATEST,
     os: OS.MacOS,
     osVersion: "13",
     arch: Arch.X64,
+  cleanupDisk: false,
+    updateEnvironment: true,
     msystem: Msystem.Native,
   };
 
@@ -84,23 +96,19 @@ describe("installDarwin (Flang)", () => {
   });
 
   it("installs via Homebrew when version is LATEST", async () => {
-    await installDarwin(baseTarget);
+    await installDarwin(baseInputs);
 
     expect(mockedExec).toHaveBeenCalledWith("brew", ["install", "flang"]);
-    expect(mockedExportVariable).toHaveBeenCalledWith(
-      "FC",
-      expect.stringContaining("flang"),
-    );
-  });
+    });
 
   it("downloads from GitHub when version is specified", async () => {
-    const target = { ...baseTarget, version: "19" };
+    const inputs = { ...baseInputs, version: "19" };
     mockedTc.find.mockReturnValue("");
     mockedTc.downloadTool.mockResolvedValue("/tmp/llvm.tar.xz");
     mockedTc.extractTar.mockResolvedValue("/tmp/llvm-extracted");
     mockedTc.cacheDir.mockResolvedValue("/cache/llvm");
 
-    await installDarwin(target);
+    await installDarwin(inputs);
 
     expect(mockedTc.downloadTool).toHaveBeenCalledWith(
       expect.stringContaining("github.com/llvm/llvm-project/releases/download"),
@@ -109,30 +117,29 @@ describe("installDarwin (Flang)", () => {
     expect(core.addPath).toHaveBeenCalledWith(expect.stringContaining("bin"));
   });
 
-  it("exports environment variables", async () => {
-    await installDarwin(baseTarget);
+  it("creates an unversioned flang symlink when only flang-new is present (LLVM < 20)", async () => {
+    const inputs = { ...baseInputs, version: "19" };
+    mockedTc.find.mockReturnValue("");
+    mockedTc.downloadTool.mockResolvedValue("/tmp/llvm19.tar.xz");
+    mockedTc.extractTar.mockResolvedValue("/tmp/llvm19-extracted");
+    mockedTc.cacheDir.mockResolvedValue("/cache/llvm19");
 
-    expect(mockedExportVariable).toHaveBeenCalledWith("FC", expect.any(String));
-    expect(mockedExportVariable).toHaveBeenCalledWith(
-      "CC",
-      expect.stringContaining("clang"),
-    );
-    expect(mockedExportVariable).toHaveBeenCalledWith(
-      "CXX",
-      expect.stringContaining("clang++"),
-    );
-    expect(mockedExportVariable).toHaveBeenCalledWith(
-      "FPM_FC",
-      expect.any(String),
-    );
-    expect(mockedExportVariable).toHaveBeenCalledWith(
-      "FPM_CC",
-      expect.stringContaining("clang"),
-    );
-    expect(mockedExportVariable).toHaveBeenCalledWith(
-      "FPM_CXX",
-      expect.stringContaining("clang++"),
-    );
+    // Simulate an LLVM 19 archive that ships only `flang-new` (no bare `flang`).
+    const binDir = "/cache/llvm19/bin";
+    mockedFs.existsSync.mockImplementation((p: fs.PathLike) => {
+      if (String(p) === `${binDir}/flang`) return false;
+      return true; // flang-new, clang, clang++ all present
+    });
+
+    await installDarwin(inputs);
+
+    const flangNew = `${binDir}/flang-new`;
+    expect(fs.symlinkSync).toHaveBeenCalledWith(flangNew, `${binDir}/flang`);
+  });
+
+  it("exports environment variables", async () => {
+    await installDarwin(baseInputs);
+
     expect(mockedExportVariable).toHaveBeenCalledWith(
       "SDKROOT",
       "/path/to/SDK",
@@ -140,7 +147,12 @@ describe("installDarwin (Flang)", () => {
   });
 
   it("resolves and returns the installed version", async () => {
-    const version = await installDarwin(baseTarget);
-    expect(version).toBe("flang version 18.1.0");
+    const result = await installDarwin(baseInputs);
+    expect(result).toEqual({
+      version: "flang version 18.1.0",
+      fc: "/usr/local/opt/flang/bin/flang",
+      cc: "/usr/local/opt/llvm/bin/clang",
+      cxx: "/usr/local/opt/llvm/bin/clang++",
+    });
   });
 });

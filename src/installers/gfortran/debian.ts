@@ -1,9 +1,12 @@
 import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 import * as cache from "@actions/cache";
-import { Arch } from "../../types";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { Arch, type InstallationResult } from "../../types";
 import { resolveVersion } from "../../resolve_version";
-import type { Target } from "../../types";
+import type { Inputs } from "../../types";
 
 // Make sure the versions are always in descending order. The first one will be
 // used as the default if no version was specified by the user.
@@ -12,37 +15,98 @@ const SUPPORTED_VERSIONS = {
   [Arch.ARM64]: ["16", "15", "14", "13", "12", "11"],
 } as const satisfies Record<Arch, readonly string[]>;
 
-const CACHE_PATHS = ["/var/cache/apt/archives"];
+const CACHE_SCHEMA_VERSION = "v2";
 
-function aptCacheKey(version: string, osVersion: string): string {
-  return `apt-gfortran-${osVersion}-${version}`;
+function aptCacheKey(inputs: Inputs, version: string): string {
+  return [
+    "apt-gfortran",
+    CACHE_SCHEMA_VERSION,
+    inputs.osVersion,
+    inputs.arch,
+    version,
+  ].join("-");
 }
 
-export async function installDebian(target: Target): Promise<string> {
-  const version = resolveVersion(target, SUPPORTED_VERSIONS);
-  core.info(`Installing GFortran ${version} on Linux (${target.arch})...`);
+function aptCacheDir(inputs: Inputs, version: string): string {
+  return path.join(
+    process.env.RUNNER_TEMP ?? os.tmpdir(),
+    "setup-fortran",
+    "apt",
+    "gfortran",
+    inputs.osVersion,
+    inputs.arch,
+    version,
+  );
+}
 
-  const cacheKey = aptCacheKey(version, target.osVersion);
-  const cacheHit = await cache.restoreCache(CACHE_PATHS, cacheKey);
+function aptCacheOptions(cacheDir: string): string[] {
+  return ["-o", `Dir::Cache::archives=${cacheDir}`];
+}
+
+const APT_TIMEOUT_OPTS: string[] = [
+  "-o",
+  "Acquire::http::Timeout=30",
+  "-o",
+  "Acquire::http::ConnectTimeout=20",
+  "-o",
+  "Acquire::https::Timeout=30",
+  "-o",
+  "Acquire::https::ConnectTimeout=20",
+  "-o",
+  "Acquire::Retries=0",
+];
+
+export async function installDebian(
+  inputs: Inputs,
+): Promise<InstallationResult> {
+  const version = resolveVersion(inputs, SUPPORTED_VERSIONS);
+  core.info(`Installing GFortran ${version} on Linux (${inputs.arch})...`);
+
+  const packages = [`gcc-${version}`, `g++-${version}`, `gfortran-${version}`];
+  const cacheDir = aptCacheDir(inputs, version);
+  const cachePaths = [cacheDir];
+  const cacheKey = aptCacheKey(inputs, version);
+
+  // APT expects this directory to exist beneath its archive directory.
+  fs.mkdirSync(path.join(cacheDir, "partial"), { recursive: true });
+  let cacheHit: string | undefined;
+  try {
+    cacheHit = await cache.restoreCache(cachePaths, cacheKey);
+  } catch (err) {
+    core.warning(
+      `Could not restore the GFortran package cache; proceeding without it: ${String(err)}`,
+    );
+  }
+
+  if (needsPpa(version, inputs.osVersion)) {
+    core.info(`Adding PPA for GFortran ${version}...`);
+    await addAptRepositoryWithRetry("ppa:ubuntu-toolchain-r/test");
+  }
+
+  await aptGetUpdateWithRetry(!!cacheHit);
 
   if (cacheHit) {
     core.info(`Cache hit for ${cacheKey}, installing from cache...`);
-    await exec.exec("sudo", [
-      "apt-get",
-      "install",
-      "-y",
-      "--no-download",
-      "--ignore-missing",
-      `gcc-${version}`,
-      `gfortran-${version}`,
-    ]);
-  } else {
-    if (needsPpa(version, target.osVersion)) {
-      core.info(`Adding PPA for GFortran ${version}...`);
-      await addAptRepositoryWithRetry("ppa:ubuntu-toolchain-r/test");
+    try {
+      await aptGetInstallFromCache(packages, cacheDir);
+      await verifyInstalledToolchain(version);
+    } catch (err) {
+      core.warning(
+        `Cached GFortran packages were incomplete or invalid; ` +
+          `falling back to an online installation: ${String(err)}`,
+      );
+      await aptGetInstallWithRetry(packages, cacheDir);
+      await verifyInstalledToolchain(version);
     }
-    await aptGetInstallWithRetry([`gcc-${version}`, `gfortran-${version}`]);
-    await cache.saveCache(CACHE_PATHS, cacheKey);
+  } else {
+    await aptGetInstallWithRetry(packages, cacheDir);
+    await verifyInstalledToolchain(version);
+    try {
+      await prepareCacheForSave(cacheDir);
+      await cache.saveCache(cachePaths, cacheKey);
+    } catch (err) {
+      core.warning(`Could not save the GFortran package cache: ${String(err)}`);
+    }
   }
 
   await exec.exec("sudo", [
@@ -58,44 +122,34 @@ export async function installDebian(target: Target): Promise<string> {
     `/usr/bin/gfortran-${version}`,
   ]);
 
-  core.info(`Setting FC, F77, and F90 environment variables...`);
-  core.exportVariable("FC", `gfortran-${version}`);
-  core.exportVariable("F77", `gfortran-${version}`);
-  core.exportVariable("F90", `gfortran-${version}`);
-  core.exportVariable("CC", `gcc-${version}`);
-  core.exportVariable("CXX", `g++-${version}`);
-  core.exportVariable("FPM_FC", `gfortran-${version}`);
-  core.exportVariable("FPM_CC", `gcc-${version}`);
-  core.exportVariable("FPM_CXX", `g++-${version}`);
-
-  const resolvedVersion = await resolveInstalledVersion();
+  const resolvedVersion = await resolveInstalledVersion(version);
   core.info(`GFortran ${resolvedVersion} installed successfully.`);
-  return resolvedVersion;
+  const result = {
+    version: resolvedVersion,
+    fc: `gfortran-${version}`,
+    cc: `gcc-${version}`,
+    cxx: `g++-${version}`,
+  };
+  return result;
 }
 
 async function aptGetInstallWithRetry(
   packages: string[],
-  maxAttempts = 5,
+  cacheDir: string,
+  maxAttempts = 3,
 ): Promise<void> {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       await exec.exec("sudo", [
-        "apt-get",
-        "update",
-        "-y",
-        "-o",
-        "Acquire::http::Timeout=60",
-        "-o",
-        "Acquire::Retries=3",
-      ]);
-      await exec.exec("sudo", [
+        "timeout",
+        "--signal=TERM",
+        "--kill-after=30s",
+        "15m",
         "apt-get",
         "install",
         "-y",
-        "-o",
-        "Acquire::http::Timeout=60",
-        "-o",
-        "Acquire::Retries=3",
+        ...APT_TIMEOUT_OPTS,
+        ...aptCacheOptions(cacheDir),
         ...packages,
       ]);
       return;
@@ -106,6 +160,75 @@ async function aptGetInstallWithRetry(
       );
       await new Promise((res) => setTimeout(res, attempt * 10_000));
     }
+  }
+}
+
+async function prepareCacheForSave(cacheDir: string): Promise<void> {
+  // APT may leave root-owned lock and partial-download metadata behind. They
+  // are not reusable package data and can prevent the cache client from
+  // archiving the directory as the unprivileged runner user.
+  await exec.exec("sudo", ["chown", "-R", os.userInfo().username, cacheDir]);
+  fs.rmSync(path.join(cacheDir, "lock"), { force: true });
+  fs.rmSync(path.join(cacheDir, "partial"), {
+    recursive: true,
+    force: true,
+  });
+}
+
+async function aptGetUpdateWithRetry(
+  cacheHit: boolean,
+  maxAttempts = 3,
+): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await exec.exec("sudo", [
+        "timeout",
+        "--signal=TERM",
+        "--kill-after=10s",
+        "5m",
+        "apt-get",
+        "update",
+        "-y",
+        ...APT_TIMEOUT_OPTS,
+      ]);
+      return;
+    } catch (err) {
+      // A warm cache already holds the package archives; a transiently
+      // unreachable index mirror (e.g. the Azure mirror going stale) must
+      // not block an otherwise-cached installation — continue with the
+      // cached/stale package index instead of hanging or failing the job.
+      if (cacheHit) {
+        core.warning(
+          "apt-get update did not complete cleanly; continuing with cached/stale package index.",
+        );
+        return;
+      }
+      if (attempt === maxAttempts) throw err;
+      core.warning(
+        `apt-get update failed (attempt ${attempt.toString()}/${maxAttempts.toString()}), retrying in ${(attempt * 10).toString()}s...`,
+      );
+      await new Promise((res) => setTimeout(res, attempt * 10_000));
+    }
+  }
+}
+
+async function aptGetInstallFromCache(
+  packages: string[],
+  cacheDir: string,
+): Promise<void> {
+  await exec.exec("sudo", [
+    "apt-get",
+    "install",
+    "-y",
+    "--no-download",
+    ...aptCacheOptions(cacheDir),
+    ...packages,
+  ]);
+}
+
+async function verifyInstalledToolchain(version: string): Promise<void> {
+  for (const tool of ["gcc", "g++", "gfortran"]) {
+    await exec.exec(`${tool}-${version}`, ["--version"], { silent: true });
   }
 }
 
@@ -134,9 +257,9 @@ async function addAptRepositoryWithRetry(
   }
 }
 
-async function resolveInstalledVersion(): Promise<string> {
+async function resolveInstalledVersion(version: string): Promise<string> {
   let output = "";
-  await exec.exec("gfortran", ["--version"], {
+  await exec.exec(`gfortran-${version}`, ["--version"], {
     listeners: {
       stdout: (data: Buffer) => {
         output += data.toString();

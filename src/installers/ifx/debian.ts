@@ -2,13 +2,16 @@ import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 import * as cache from "@actions/cache";
 import * as fs from "fs";
-import { Arch, type Target } from "../../types";
+import { Arch, type InstallationResult, type Inputs } from "../../types";
 import { resolveVersion } from "../../resolve_version";
+import {
+  saveCompilerCache,
+  validateRestoredCompilerCache,
+} from "../../cache_validation";
 
-// The first entry is used as the default when LATEST is requested.
-// ARM64 is not supported: Intel oneAPI does not provide Linux ARM64 packages.
 const SUPPORTED_VERSIONS = {
   [Arch.X64]: [
+    "2026.1",
     "2026.0",
     "2025.3",
     "2025.2",
@@ -38,14 +41,31 @@ const SUPPORTED_VERSIONS = {
   [Arch.ARM64]: undefined,
 } as const satisfies Record<Arch, readonly string[] | undefined>;
 
-export async function installDebian(target: Target): Promise<string> {
-  const version = resolveVersion(target, SUPPORTED_VERSIONS, {
+const APT_TIMEOUT_OPTS = [
+  "-o",
+  "Acquire::http::Timeout=30",
+  "-o",
+  "Acquire::http::ConnectTimeout=20",
+  "-o",
+  "Acquire::https::Timeout=30",
+  "-o",
+  "Acquire::https::ConnectTimeout=20",
+  "-o",
+  "Acquire::Retries=0",
+];
+
+const WGET_TIMEOUT_ARGS = ["--timeout=30", "--connect-timeout=20", "--tries=3"];
+
+export async function installDebian(
+  inputs: Inputs,
+): Promise<InstallationResult> {
+  const version = resolveVersion(inputs, SUPPORTED_VERSIONS, {
     resolveMinorToLatestPatch: true,
   });
-  core.info(`Installing ifx ${version} on Linux (${target.arch})...`);
+  core.info(`Installing ifx ${version} on Linux (${inputs.arch})...`);
 
   const ONEAPI_ROOT = "/opt/intel/oneapi";
-  const cacheKey = `oneapi-ifx-${version}`;
+  const cacheKey = `oneapi-ifx-validated-v1-${inputs.arch}-${version}`;
   const cachePaths = [ONEAPI_ROOT];
 
   if (!fs.existsSync(ONEAPI_ROOT)) {
@@ -53,13 +73,29 @@ export async function installDebian(target: Target): Promise<string> {
   }
 
   const cacheHit = await cache.restoreCache(cachePaths, cacheKey);
+  const setVarsScript = `${ONEAPI_ROOT}/setvars.sh`;
+  const cacheValid = cacheHit
+    ? await validateRestoredCompilerCache(
+        `ifx ${version}`,
+        [setVarsScript],
+        "bash",
+        [
+          "-c",
+          `source "${setVarsScript}" --force && ifx --version && icx --version && icpx --version`,
+        ],
+      )
+    : false;
 
-  if (!cacheHit) {
+  if (!cacheValid) {
+    if (cacheHit) {
+      await exec.exec("sudo", ["rm", "-rf", ONEAPI_ROOT]);
+      await exec.exec("sudo", ["mkdir", "-p", ONEAPI_ROOT]);
+    }
     core.info("Adding Intel oneAPI apt repository...");
     await exec.exec("bash", [
       "-c",
       [
-        `wget -O- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB`,
+        `wget ${WGET_TIMEOUT_ARGS.join(" ")} -O- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB`,
         `| gpg --dearmor`,
         `| sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg > /dev/null`,
       ].join(" "),
@@ -69,15 +105,7 @@ export async function installDebian(target: Target): Promise<string> {
       `echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneAPI.list`,
     ]);
 
-    await exec.exec("sudo", [
-      "apt-get",
-      "update",
-      "-y",
-      "-o",
-      "Acquire::http::Timeout=60",
-      "-o",
-      "Acquire::Retries=3",
-    ]);
+    await aptGetUpdateWithRetry();
 
     const fortranPkg = `intel-oneapi-compiler-fortran-${version}`;
     const LEGACY_CPP_PKG_VERSIONS = ["2021", "2022", "2023"];
@@ -89,23 +117,21 @@ export async function installDebian(target: Target): Promise<string> {
     const cppPkg = `${cppPkgBase}-${version}`;
 
     core.info(`Installing apt packages ${fortranPkg} and ${cppPkg}...`);
-    await exec.exec("sudo", [
-      "apt-get",
+
+    await aptInstallWithRetry([
       "install",
       "-y",
       "--no-install-recommends",
+      ...APT_TIMEOUT_OPTS,
       fortranPkg,
       cppPkg,
     ]);
 
-    await cache.saveCache(cachePaths, cacheKey);
+    await saveCompilerCache(cachePaths, cacheKey);
   } else {
     core.info(`Cache hit for ${cacheKey}, skipping installation...`);
   }
 
-  // setvars.sh sourcing always runs — cache hit or miss — because the
-  // environment variables are not cached, only the files are.
-  const setVarsScript = "/opt/intel/oneapi/setvars.sh";
   core.info(`Sourcing ${setVarsScript} and exporting environment...`);
 
   let envOutput = "";
@@ -122,26 +148,107 @@ export async function installDebian(target: Target): Promise<string> {
     if (eqIdx === -1) continue;
     const key = line.substring(0, eqIdx);
     const val = line.substring(eqIdx + 1);
-    // Only export oneAPI/Intel/PATH-related variables.
+
     if (
       /^(PATH|LD_LIBRARY_PATH|.*INTEL.*|.*ONEAPI.*|.*MKL.*|MKLROOT|CMPLR_ROOT)$/i.test(
         key,
       )
     ) {
       core.exportVariable(key, val);
+      process.env[key] = val; // Keeps the Node process environment synchronized
     }
   }
 
-  core.exportVariable("FC", "ifx");
-  core.exportVariable("CC", "icx");
-  core.exportVariable("CXX", "icpx");
-  core.exportVariable("FPM_FC", "ifx");
-  core.exportVariable("FPM_CC", "icx");
-  core.exportVariable("FPM_CXX", "icpx");
-
   const resolvedVersion = await resolveInstalledVersion();
   core.info(`ifx ${resolvedVersion} installed successfully.`);
-  return resolvedVersion;
+  return {
+    version: resolvedVersion,
+    fc: "ifx",
+    cc: "icx",
+    cxx: "icpx",
+  };
+}
+
+async function aptInstallWithRetry(
+  args: string[],
+  maxAttempts = 3,
+): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const exitCode = await exec.exec(
+      "sudo",
+      [
+        "timeout",
+        "--signal=TERM",
+        "--kill-after=30s",
+        "15m",
+        "apt-get",
+        ...args,
+      ],
+      {
+        ignoreReturnCode: true,
+      },
+    );
+
+    if (exitCode === 0) return;
+
+    if (attempt === maxAttempts) {
+      throw new Error(
+        `apt-get install failed after ${maxAttempts.toString()} attempts with exit code ${exitCode.toString()}.`,
+      );
+    }
+
+    core.warning(
+      `apt-get install failed (attempt ${attempt.toString()}/${maxAttempts.toString()}). Attempting to repair dependencies...`,
+    );
+
+    await exec.exec(
+      "sudo",
+      [
+        "timeout",
+        "--signal=TERM",
+        "--kill-after=30s",
+        "10m",
+        "apt-get",
+        "--fix-broken",
+        "install",
+        "-y",
+        ...APT_TIMEOUT_OPTS,
+      ],
+      {
+        ignoreReturnCode: true,
+      },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 15_000));
+  }
+}
+
+// `apt-get update` hits live mirrors and is the most common stall point; a
+// non-zero exit (e.g. a flaky repo / stale signature) should be tolerated with
+// a couple of bounded retries rather than stalling the whole job. Total worst
+// case is bounded by APT_TIMEOUT_OPTS' ConnectTimeout plus the backoff sleeps.
+async function aptGetUpdateWithRetry(maxAttempts = 3): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await exec.exec("sudo", [
+        "timeout",
+        "--signal=TERM",
+        "--kill-after=10s",
+        "5m",
+        "apt-get",
+        "update",
+        "-y",
+        ...APT_TIMEOUT_OPTS,
+      ]);
+      return;
+    } catch (err) {
+      if (attempt === maxAttempts) throw err;
+      core.warning(
+        `apt-get update failed (attempt ${attempt.toString()}/${maxAttempts.toString()}), retrying in ${(attempt * 10).toString()}s...`,
+      );
+      await new Promise((res) => setTimeout(res, attempt * 10_000));
+    }
+  }
 }
 
 async function resolveInstalledVersion(): Promise<string> {

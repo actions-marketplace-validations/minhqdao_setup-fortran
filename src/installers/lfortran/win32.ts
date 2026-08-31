@@ -2,9 +2,24 @@ import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 import * as path from "path";
 import * as fs from "fs";
-import { Arch, LATEST, Msystem, type Target } from "../../types";
+import {
+  Arch,
+  LATEST,
+  Msystem,
+  OS,
+  type InstallationResult,
+  type Inputs,
+} from "../../types";
 import { resolveWindowsVersion } from "../../resolve_version";
 import { setupMSYS2 } from "../../setup_msys2";
+import { miniforgeInstaller as resolveMiniforgeInstaller } from "../../miniforge";
+import { verifySha256 } from "../../verify_download";
+import {
+  createInstallerTempDir,
+  isReusableLFortranEnvironment,
+  lfortranEnvironment,
+  resetLFortranEnvironment,
+} from "../../lfortran_environment";
 
 // Make sure the versions are always in descending order. The first one will be
 // used as the default if no version was specified by the user.
@@ -21,6 +36,7 @@ import { setupMSYS2 } from "../../setup_msys2";
 const SUPPORTED_VERSIONS = {
   [Arch.X64]: {
     [Msystem.Native]: [
+      "0.64.0",
       "0.63.0",
       "0.62.0",
       "0.61.0",
@@ -42,13 +58,15 @@ const SUPPORTED_VERSIONS = {
   Record<Msystem, readonly string[] | undefined>
 >;
 
-export async function installWin32(target: Target): Promise<string> {
-  switch (target.msystem) {
+export async function installWin32(
+  inputs: Inputs,
+): Promise<InstallationResult> {
+  switch (inputs.msystem) {
     case Msystem.Native:
-      return await installConda(target);
+      return await installConda(inputs);
     case Msystem.UCRT64:
     case Msystem.Clang64:
-      return await installMSYS2(target);
+      return await installMSYS2(inputs);
   }
 }
 
@@ -59,76 +77,65 @@ export async function installWin32(target: Target): Promise<string> {
 //   lfortran.exe lives in <prefix>\ (the prefix root itself), not bin\.
 //   Scripts\ holds Python entry-point wrappers; Library\bin\ holds DLLs.
 //   All three need to be on PATH for the toolchain to work correctly.
-async function installConda(target: Target): Promise<string> {
-  const version = resolveWindowsVersion(target, SUPPORTED_VERSIONS);
+async function installConda(inputs: Inputs): Promise<InstallationResult> {
+  const version = resolveWindowsVersion(inputs, SUPPORTED_VERSIONS);
 
-  const gitLink = "C:\\Program Files\\Git\\usr\\bin\\link.exe";
-  if (fs.existsSync(gitLink)) {
-    core.info("Moving conflicting Git link.exe to link.exe.bak...");
+  core.info(
+    `Installing LFortran ${version} on Windows (${inputs.arch}) via conda-forge...`,
+  );
+
+  const environment = lfortranEnvironment(inputs, version);
+  const miniforge = resolveMiniforgeInstaller(OS.Windows, inputs.arch);
+  if (await isReusableLFortranEnvironment(environment, version)) {
+    core.info(`Reusing LFortran ${version} from ${environment.envPrefix}.`);
+  } else {
+    resetLFortranEnvironment(environment);
+    const tempDir = createInstallerTempDir();
+    const miniforgeInstaller = path.join(tempDir, "miniforge-install.exe");
     try {
-      fs.renameSync(gitLink, `${gitLink}.bak`);
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      core.warning(`Could not move Git link.exe: ${message}`);
+      await exec.exec("curl", [
+        "-fsSL",
+        "--retry",
+        "3",
+        "--retry-delay",
+        "15",
+        "-o",
+        miniforgeInstaller,
+        miniforge.url,
+      ]);
+      await verifySha256(miniforgeInstaller, miniforge.sha256);
+      await exec.exec(miniforgeInstaller, [
+        "/S",
+        `/D=${environment.miniforgePrefix}`,
+      ]);
+      await exec.exec(environment.conda, [
+        "create",
+        "-y",
+        "-p",
+        environment.envPrefix,
+        "-c",
+        "conda-forge",
+        "--solver=classic",
+        `lfortran==${version}`,
+        "lld",
+      ]);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
     }
   }
 
-  core.info(
-    `Installing LFortran ${version} on Windows (${target.arch}) via conda-forge...`,
-  );
-
-  const condaPrefix = "C:\\lfortran-conda";
-  const miniforgeInstaller = "C:\\miniforge-install.exe";
-
-  const arch = target.arch === Arch.ARM64 ? "arm64" : "x86_64";
-  const miniforgeUrl = `https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Windows-${arch}.exe`;
-
-  core.info(`Downloading Miniforge from ${miniforgeUrl}...`);
-  await exec.exec("curl", [
-    "-fsSL",
-    "--retry",
-    "3",
-    "--retry-delay",
-    "15",
-    "-o",
-    miniforgeInstaller,
-    miniforgeUrl,
-  ]);
-
-  // The Miniforge Windows installer is NSIS-based. /S = silent, /D= sets the
-  // install prefix and must be the last argument with no quotes around the path.
-  core.info(`Installing Miniforge to ${condaPrefix}...`);
-  await exec.exec(miniforgeInstaller, ["/S", `/D=${condaPrefix}`]);
-
-  const condaExe = path.join(condaPrefix, "Scripts", "conda.exe");
-
-  core.info(`Installing lfortran==${version} from conda-forge...`);
-  await exec.exec(`"${condaExe}"`, [
-    "create",
-    "-y",
-    "-n",
-    "lfortran",
-    "-c",
-    "conda-forge",
-    "--solver=classic",
-    `lfortran==${version}`,
-    "lld",
-  ]);
-
-  const envPrefix = path.join(condaPrefix, "envs", "lfortran");
-  const libraryBin = path.join(envPrefix, "Library", "bin");
-  const lfortranExe = path.join(libraryBin, "lfortran.exe");
-
-  if (!fs.existsSync(lfortranExe)) {
-    throw new Error(`lfortran.exe not found at expected path: ${lfortranExe}`);
+  if (!fs.existsSync(environment.lfortran)) {
+    throw new Error(
+      `lfortran.exe not found at expected path: ${environment.lfortran}`,
+    );
   }
 
-  core.addPath(envPrefix);
-  core.addPath(path.join(envPrefix, "Scripts"));
-  core.addPath(libraryBin);
+  core.addPath(environment.envPrefix);
+  core.addPath(path.join(environment.envPrefix, "Scripts"));
+  core.addPath(environment.binDir);
 
-  const lldLink = path.join(libraryBin, "lld-link.exe");
-  const proxyLink = path.join(libraryBin, "link.exe");
+  const lldLink = path.join(environment.binDir, "lld-link.exe");
+  const proxyLink = path.join(environment.binDir, "link.exe");
 
   if (fs.existsSync(lldLink)) {
     if (!fs.existsSync(proxyLink)) {
@@ -150,55 +157,81 @@ async function installConda(target: Target): Promise<string> {
     );
   }
 
-  core.exportVariable("FC", lfortranExe);
-  core.exportVariable("CC", path.join(libraryBin, "clang.exe"));
-  core.exportVariable("CXX", path.join(libraryBin, "clang++.exe"));
-  core.exportVariable("FPM_FC", lfortranExe);
-  core.exportVariable("FPM_CC", path.join(libraryBin, "clang.exe"));
-  core.exportVariable("FPM_CXX", path.join(libraryBin, "clang++.exe"));
   core.exportVariable(
     "LFORTRAN_OMP_LIB_DIR",
-    path.join(envPrefix, "Library", "lib"),
+    path.join(environment.envPrefix, "Library", "lib"),
   );
 
-  const resolvedVersion = await resolveInstalledVersion(lfortranExe);
+  const resolvedVersion = await resolveInstalledVersion(environment.lfortran);
   core.info(
     `LFortran ${resolvedVersion} installed successfully on Windows (conda).`,
   );
-  return resolvedVersion;
+  // The companion C/C++ compiler is the system `clang`/`clang++` on PATH,
+  // matching the macOS/Linux lfortran installers. The `lfortran` conda-forge
+  // package does not ship clang, but GitHub Windows runners provide LLVM on
+  // PATH, so the companion-compiler check resolves it. This keeps the action
+  // consistent across platforms.
+  const result = {
+    version: resolvedVersion,
+    fc: environment.lfortran,
+    cc: "clang",
+    cxx: "clang++",
+  };
+  return result;
 }
 
 // Installs lfortran via MSYS2 (rolling release).
 // The binary lives in C:\msys64\<msystem>\bin\lfortran.exe.
-async function installMSYS2(target: Target): Promise<string> {
+async function installMSYS2(inputs: Inputs): Promise<InstallationResult> {
+  const version = resolveWindowsVersion(inputs, SUPPORTED_VERSIONS);
   core.info(
-    `Installing LFortran on Windows (MSYS2/${target.msystem}, rolling release)...`,
+    `Installing LFortran ${version} on Windows (MSYS2/${inputs.msystem}, rolling release)...`,
   );
 
-  await setupMSYS2(target.msystem, ["lfortran"]);
-
-  const msysBin = path.join("C:\\msys64", target.msystem, "bin");
+  const msysBin = path.join("C:\\msys64", inputs.msystem, "bin");
   const lfortranExe = path.join(msysBin, "lfortran.exe");
+  let resolvedVersion: string | undefined;
+  if (fs.existsSync(lfortranExe)) {
+    try {
+      resolvedVersion = await resolveInstalledVersion(lfortranExe);
+      core.info(
+        `Reusing existing LFortran ${resolvedVersion} from ${lfortranExe}.`,
+      );
+    } catch (error) {
+      core.warning(
+        `Existing MSYS2 LFortran is unusable; reinstalling it: ${String(error)}`,
+      );
+    }
+  }
+
+  if (!resolvedVersion) {
+    await setupMSYS2(inputs.msystem, ["lfortran"]);
+    if (!fs.existsSync(lfortranExe)) {
+      throw new Error(
+        `lfortran.exe not found at expected path: ${lfortranExe}`,
+      );
+    }
+    resolvedVersion = await resolveInstalledVersion(lfortranExe);
+  }
 
   core.addPath(msysBin);
 
-  core.exportVariable("FC", lfortranExe);
-  core.exportVariable("CC", path.join(msysBin, "clang.exe"));
-  core.exportVariable("CXX", path.join(msysBin, "clang++.exe"));
-  core.exportVariable("FPM_FC", lfortranExe);
-  core.exportVariable("FPM_CC", path.join(msysBin, "clang.exe"));
-  core.exportVariable("FPM_CXX", path.join(msysBin, "clang++.exe"));
   core.exportVariable(
     "LFORTRAN_OMP_LIB_DIR",
-    path.join("C:\\msys64", target.msystem, "lib"),
+    path.join("C:\\msys64", inputs.msystem, "lib"),
   );
-  core.exportVariable("WINDOWS_ENV", target.msystem);
+  core.exportVariable("WINDOWS_ENV", inputs.msystem);
 
-  const resolvedVersion = await resolveInstalledVersion(lfortranExe);
   core.info(
-    `LFortran ${resolvedVersion} installed successfully on Windows (MSYS2/${target.msystem}).`,
+    `LFortran ${resolvedVersion} installed successfully on Windows (MSYS2/${inputs.msystem}).`,
   );
-  return resolvedVersion;
+  const result = {
+    version: resolvedVersion,
+    fc: lfortranExe,
+    cc: path.join(msysBin, "clang.exe"),
+    cxx: path.join(msysBin, "clang++.exe"),
+  };
+  return result;
 }
 
 async function resolveInstalledVersion(binaryPath: string): Promise<string> {

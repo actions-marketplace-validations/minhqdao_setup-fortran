@@ -2,15 +2,34 @@ import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 import * as cache from "@actions/cache";
 import * as tc from "@actions/tool-cache";
-import { Arch, OS, Msystem, type Target } from "../../types";
+import {
+  Arch,
+  Msystem,
+  type InstallationResult,
+  type Inputs,
+} from "../../types";
 import { resolveWindowsVersion } from "../../resolve_version";
 import * as fs from "fs";
 import * as os from "os";
 import path from "path";
+import { addMsvcBinFromPath } from "../../setup_msvc";
+import { verifyIntelAuthenticode } from "../../verify_download";
+import {
+  saveCompilerCache,
+  validateRestoredCompilerCache,
+} from "../../cache_validation";
 
 // Only versions with a known installer URL are listed.
 // LATEST resolves to the first entry.
 const IFX_RELEASES = [
+  {
+    version: "2026.1.1",
+    url: "https://registrationcenter-download.intel.com/akdlm/IRC_NAS/a43777b7-be5a-4fb6-97f9-bf4ae49eeb33/intel-fortran-compiler-2026.1.1.20_offline.exe",
+  },
+  {
+    version: "2026.1.0",
+    url: "https://registrationcenter-download.intel.com/akdlm/IRC_NAS/fe796a48-cd17-4b7b-b5ad-445b36d42f0f/intel-fortran-compiler-2026.1.0.101_offline.exe",
+  },
   {
     version: "2026.0.0",
     url: "https://registrationcenter-download.intel.com/akdlm/IRC_NAS/9af38d13-867b-45af-a950-0b42d9bac1ae/intel-fortran-compiler-2026.0.0.566_offline.exe",
@@ -114,11 +133,20 @@ const SUPPORTED_VERSIONS = {
   },
 } satisfies Record<Arch, Record<Msystem, readonly string[] | undefined>>;
 
+const LEGACY_KIT_VERSIONS = new Set([
+  "2022.2.0",
+  "2022.3.0",
+  "2023.1.0",
+  "2023.2.0",
+]);
+
 const ONEAPI_ROOT = "C:\\Program Files (x86)\\Intel\\oneAPI";
 const SETVARS_BAT = `${ONEAPI_ROOT}\\setvars.bat`;
 
-export async function installWin32(target: Target): Promise<string> {
-  const version = resolveWindowsVersion(target, SUPPORTED_VERSIONS, {
+export async function installWin32(
+  inputs: Inputs,
+): Promise<InstallationResult> {
+  const version = resolveWindowsVersion(inputs, SUPPORTED_VERSIONS, {
     resolveMinorToLatestPatch: true,
   });
 
@@ -130,9 +158,9 @@ export async function installWin32(target: Target): Promise<string> {
     );
   }
 
-  core.info(`Installing ifx ${version} on Windows (${target.arch})...`);
+  core.info(`Installing ifx ${version} on Windows (${inputs.arch})...`);
 
-  const cacheKey = `ifx-win32-${target.arch}-${version}`;
+  const cacheKey = `ifx-win32-validated-v1-${inputs.arch}-${version}`;
   const cachePaths = [ONEAPI_ROOT];
 
   if (!fs.existsSync(ONEAPI_ROOT)) {
@@ -158,20 +186,47 @@ export async function installWin32(target: Target): Promise<string> {
     }
   }
 
-  if (cacheHit) {
-    core.info(`Restored ifx installation from cache (${cacheHit}).`);
+  const cacheValid = cacheHit
+    ? await validateRestoredCompilerCache(
+        `ifx ${version}`,
+        [SETVARS_BAT],
+        "cmd",
+        [
+          "/D",
+          "/S",
+          "/C",
+          `call "${SETVARS_BAT}" --force >nul && ifx --version >nul`,
+        ],
+      )
+    : false;
+
+  if (cacheValid) {
+    core.info(
+      `Restored ifx installation from cache (${cacheHit ?? cacheKey}).`,
+    );
   } else {
+    if (cacheHit) fs.rmSync(ONEAPI_ROOT, { recursive: true, force: true });
     core.info(`Downloading installer...`);
-    const installerPath = await tc.downloadTool(
+    const installerPath = await downloadToolWithRetry(
       release.url,
       path.join(process.env.RUNNER_TEMP ?? "C:\\Temp", `ifx-${version}.exe`),
     );
 
+    core.info("Verifying installer...");
+    await verifyIntelAuthenticode(installerPath);
+
     core.info("Running silent install...");
-    await runInstallerWithRetry(installerPath);
+    const extraArgs: string[] = [];
+    if (supportsComponentFilter(version, release.url)) {
+      const componentId = await resolveFortranComponentId(installerPath);
+      if (componentId) {
+        extraArgs.push(`--components=${componentId}`);
+      }
+    }
+    await runInstallerWithRetry(installerPath, extraArgs);
 
     core.info("Saving installation to cache...");
-    await cache.saveCache(cachePaths, cacheKey);
+    await saveCompilerCache(cachePaths, cacheKey);
   }
 
   // Create a temporary batch file to capture the environment variables
@@ -224,31 +279,106 @@ export async function installWin32(target: Target): Promise<string> {
           .filter((p) => !p.toLowerCase().includes("git\\usr\\bin"))
           .join(";");
         core.exportVariable("PATH", filteredPath);
+        addMsvcBinFromPath(filteredPath);
       } else {
         core.exportVariable(key, val);
       }
     }
   }
 
-  core.exportVariable("FC", "ifx");
-  core.exportVariable("CC", "icx");
-  core.exportVariable("CXX", "icpx");
-  core.exportVariable("FPM_FC", "ifx");
-  core.exportVariable("FPM_CC", "icx");
-  core.exportVariable("FPM_CXX", "icpx");
-
   const resolvedVersion = await resolveInstalledVersion();
   core.info(`ifx ${resolvedVersion} installed successfully.`);
-  return resolvedVersion;
+  // The LLVM C/C++ drivers (icx/icpx) are only shipped by the HPC Kit
+  // installers; the Fortran-only packages used below do not include them.
+  // Use MSVC's cl, which the vcvars64 environment (initialized by the
+  // install step) puts on PATH and which ifx interoperates with for mixed
+  // builds. This mirrors how the macOS installer uses the system clang/clang++
+  // and how installWin32 for ifort advertises cl on Windows.
+  const result = {
+    version: resolvedVersion,
+    fc: "ifx",
+    cc: "cl",
+    cxx: "cl",
+  };
+  return result;
+}
+
+async function downloadToolWithRetry(
+  url: string,
+  destination: string,
+  maxAttempts = 3,
+): Promise<string> {
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await tc.downloadTool(url, destination);
+    } catch (error) {
+      lastError = error;
+
+      fs.rmSync(destination, { force: true });
+
+      if (attempt === maxAttempts) break;
+
+      const delaySeconds = attempt * 20;
+
+      core.warning(
+        `Download failed (attempt ${attempt.toString()}/${maxAttempts.toString()}), ` +
+          `retrying in ${delaySeconds.toString()}s: ${String(error)}`,
+      );
+
+      await new Promise((resolve) => setTimeout(resolve, delaySeconds * 1000));
+    }
+  }
+
+  throw lastError;
+}
+
+function isFullKitInstaller(url: string): boolean {
+  return /hpckit|hpc-toolkit/i.test(url);
+}
+
+function supportsComponentFilter(version: string, url: string): boolean {
+  return isFullKitInstaller(url) && !LEGACY_KIT_VERSIONS.has(version);
+}
+
+async function resolveFortranComponentId(
+  installerPath: string,
+): Promise<string | undefined> {
+  let output = "";
+  await exec.exec(`"${installerPath}"`, ["-s", "-a", "--list-components"], {
+    listeners: {
+      stdout: (data: Buffer) => {
+        output += data.toString();
+      },
+    },
+  });
+
+  const line = output.split("\n").find((l) => /ifort-compiler/i.test(l));
+  if (!line) {
+    core.info(
+      "This installer doesn't expose the Fortran compiler as a separately " +
+        "installable component; installing the full kit instead.",
+    );
+    return undefined;
+  }
+
+  const id = line.trim().split(/\s+/)[0];
+  if (!id) {
+    throw new Error(`Failed to parse component ID from line: "${line}"`);
+  }
+  return id;
 }
 
 async function runInstallerWithRetry(
   installerPath: string,
+  extraArgs: string[] = [],
   maxAttempts = 3,
 ): Promise<void> {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      await exec.exec(`"${installerPath}"`, [
+    const exitCode = await exec.exec(
+      `"${installerPath}"`,
+      [
         "-s",
         "-a",
         "--silent",
@@ -256,26 +386,32 @@ async function runInstallerWithRetry(
         "accept",
         "-p=NEED_VS2019_INTEGRATION=0",
         "-p=NEED_VS2022_INTEGRATION=0",
-      ]);
-      return;
-    } catch (err) {
-      const exitCode = (err as { exitCode?: number }).exitCode;
+        ...extraArgs,
+      ],
+      { ignoreReturnCode: true },
+    );
+
+    // 0 = Success, 1001 = Already installed
+    if (exitCode === 0 || exitCode === 1001) {
       if (exitCode === 1001) {
         core.info("Intel oneAPI is already installed, skipping.");
-        return;
       }
-      if (attempt === maxAttempts) throw err;
-      core.warning(
-        `Installer crashed (attempt ${attempt.toString()}/${maxAttempts.toString()}), retrying in ${(attempt * 15).toString()}s...`,
-      );
-      await new Promise((res) => setTimeout(res, attempt * 15_000));
+      return;
     }
+
+    if (attempt === maxAttempts) {
+      throw new Error(`Installer failed with exit code ${exitCode.toString()}`);
+    }
+
+    core.warning(
+      `Installer crashed with exit code ${exitCode.toString()} (attempt ${attempt.toString()}/${maxAttempts.toString()}), retrying in ${(attempt * 15).toString()}s...`,
+    );
+    await new Promise((res) => setTimeout(res, attempt * 15_000));
   }
 }
 
 async function resolveInstalledVersion(): Promise<string> {
-  const versionCommand =
-    process.platform === OS.Windows ? "/what" : "--version";
+  const versionCommand = "-V";
 
   let output = "";
   await exec.exec("ifx", [versionCommand], {

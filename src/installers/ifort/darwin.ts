@@ -2,10 +2,14 @@ import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 import * as cache from "@actions/cache";
 import * as tc from "@actions/tool-cache";
-import { Arch, type Target } from "../../types";
+import { Arch, type InstallationResult, type Inputs } from "../../types";
 import { resolveVersion } from "../../resolve_version";
 import * as fs from "fs";
 import path from "path";
+import {
+  saveCompilerCache,
+  validateRestoredCompilerCache,
+} from "../../cache_validation";
 
 // Intel dropped ifort support starting with the 2024 oneAPI release.
 // NOTE: Intel's macOS download GUIDs change frequently. These are the standard
@@ -55,39 +59,141 @@ const SUPPORTED_VERSIONS = {
 const ONEAPI_ROOT = "/opt/intel/oneapi";
 const SETVARS_SH = `${ONEAPI_ROOT}/setvars.sh`;
 
-export async function installDarwin(target: Target): Promise<string> {
-  const version = resolveVersion(target, SUPPORTED_VERSIONS);
+async function downloadInstaller(
+  url: string,
+  destPath: string,
+): Promise<string> {
+  const maxTcAttempts = 3;
+
+  for (let attempt = 1; attempt <= maxTcAttempts; attempt++) {
+    try {
+      core.info(
+        `Downloading via tool-cache (attempt ${attempt.toString()}/${maxTcAttempts.toString()})...`,
+      );
+      return await tc.downloadTool(url, destPath);
+    } catch (error) {
+      core.warning(
+        `tc.downloadTool failed (attempt ${attempt.toString()}/${maxTcAttempts.toString()}): ${String(error)}`,
+      );
+      if (attempt < maxTcAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 3000 * attempt));
+      }
+    }
+  }
+
+  core.warning(
+    "tc.downloadTool failed after all attempts. Falling back to curl...",
+  );
+  await exec.exec("curl", [
+    "-sS",
+    "-L",
+    "--retry",
+    "5",
+    "--retry-delay",
+    "5",
+    "--connect-timeout",
+    "30",
+    "--max-time",
+    "600",
+    "-o",
+    destPath,
+    url,
+  ]);
+
+  return destPath;
+}
+
+async function runInstaller(installScript: string): Promise<void> {
+  const args = [
+    installScript,
+    "-s",
+    "--action",
+    "install",
+    "--eula",
+    "accept",
+    "--ignore-errors",
+    "--components",
+    "intel.oneapi.mac.ifort-compiler",
+  ];
+  const maxAttempts = 3;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await exec.exec("sudo", args);
+      return;
+    } catch (error) {
+      if (attempt === maxAttempts) {
+        throw error;
+      }
+      const delaySeconds = attempt * 10;
+      core.warning(
+        `ifort installer failed (attempt ${attempt.toString()}/${maxAttempts.toString()}): ${String(error)}. ` +
+          `Retrying in ${delaySeconds.toString()} seconds...`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, delaySeconds * 1000));
+    }
+  }
+}
+
+export async function installDarwin(
+  inputs: Inputs,
+): Promise<InstallationResult> {
+  const version = resolveVersion(inputs, SUPPORTED_VERSIONS);
 
   const release = IFORT_RELEASES.find((r) => r.version === version);
   if (!release) {
     throw new Error(`No installer URL found for ifort ${version} on macOS.`);
   }
 
-  core.info(`Installing ifort ${version} on macOS (${target.arch})...`);
+  core.info(`Installing ifort ${version} on macOS (${inputs.arch})...`);
 
-  if (target.arch === Arch.ARM64) {
+  if (inputs.arch === Arch.ARM64) {
     throw new Error(
       "Intel Fortran (ifort) does not support Apple Silicon (ARM64). " +
-        "Please ensure your workflow uses the 'macos-13' runner.",
+        "Please ensure your workflow uses an x64 runner or Intel environment.",
     );
   }
 
-  const cacheKey = `ifort-darwin-${target.arch}-${version}`;
+  const cacheKey = `ifort-darwin-validated-v1-${inputs.arch}-${version}`;
   const cachePaths = [ONEAPI_ROOT];
 
+  // 1. Ensure directory exists AND set ownership to current runner user
+  // (Prevents gtar extraction failure during cache restoration)
   if (!fs.existsSync(ONEAPI_ROOT)) {
     await exec.exec("sudo", ["mkdir", "-p", ONEAPI_ROOT]);
   }
+  const currentUser = process.env.USER ?? "runner";
+  await exec.exec("sudo", ["chown", "-R", currentUser, ONEAPI_ROOT]);
 
+  // 2. Restore from cache if present
   const cacheHit = await cache.restoreCache(cachePaths, cacheKey);
-  if (cacheHit) {
-    core.info(`Restored ifort installation from cache (${cacheHit}).`);
-  } else {
-    core.info(`Downloading ifort DMG installer...`);
-    const dmgPath = await tc.downloadTool(
-      release.url,
-      path.join(process.env.RUNNER_TEMP ?? "/tmp", `ifort-${version}.dmg`),
+  const cacheValid = cacheHit
+    ? await validateRestoredCompilerCache(
+        `ifort ${version}`,
+        [SETVARS_SH],
+        "bash",
+        ["-c", `source "${SETVARS_SH}" --force && ifort --version`],
+      )
+    : false;
+  if (cacheValid) {
+    core.info(
+      `Restored ifort installation from cache (${cacheHit ?? cacheKey}).`,
     );
+  } else {
+    if (cacheHit) {
+      await exec.exec("sudo", ["rm", "-rf", ONEAPI_ROOT]);
+      await exec.exec("sudo", ["mkdir", "-p", ONEAPI_ROOT]);
+      await exec.exec("sudo", ["chown", "-R", currentUser, ONEAPI_ROOT]);
+    }
+    core.info(`Downloading ifort DMG installer...`);
+    const targetPath = path.join(
+      process.env.RUNNER_TEMP ?? "/tmp",
+      `ifort-${version}.dmg`,
+    );
+
+    const dmgPath = await downloadInstaller(release.url, targetPath);
+    core.info("Verifying the downloaded DMG integrity...");
+    await exec.exec("hdiutil", ["verify", dmgPath]);
 
     const mountPoint = "/Volumes/Intel_oneAPI_Installer";
 
@@ -102,9 +208,13 @@ export async function installDarwin(target: Target): Promise<string> {
         "-nobrowse",
       ]);
 
-      // Intel's silent installer script moves around depending on the release year.
-      // We search for the standard locations.
-      let installScript = path.join(mountPoint, "install.sh");
+      let installScript = path.join(
+        mountPoint,
+        "bootstrapper.app",
+        "Contents",
+        "MacOS",
+        "bootstrapper",
+      );
       if (!fs.existsSync(installScript)) {
         installScript = path.join(
           mountPoint,
@@ -115,22 +225,15 @@ export async function installDarwin(target: Target): Promise<string> {
         );
       }
       if (!fs.existsSync(installScript)) {
-        installScript = path.join(
-          mountPoint,
-          "bootstrapper.app",
-          "Contents",
-          "MacOS",
-          "bootstrapper",
-        );
+        installScript = path.join(mountPoint, "install.sh");
       }
 
       core.info(`Running silent install via ${installScript}...`);
-      await exec.exec("sudo", [installScript, "--silent", "--eula", "accept"]);
+      await runInstaller(installScript);
 
       core.info("Saving installation to cache...");
-      await cache.saveCache(cachePaths, cacheKey);
+      await saveCompilerCache(cachePaths, cacheKey);
     } finally {
-      // Always ensure the DMG is unmounted, even if the installation fails
       core.info("Unmounting DMG...");
       await exec.exec("hdiutil", ["detach", mountPoint, "-force"], {
         ignoreReturnCode: true,
@@ -161,19 +264,23 @@ export async function installDarwin(target: Target): Promise<string> {
       )
     ) {
       core.exportVariable(key, val);
+      process.env[key] = val;
     }
   }
 
-  core.exportVariable("FC", "ifort");
-  core.exportVariable("CC", "icc");
-  core.exportVariable("CXX", "icpc");
-  core.exportVariable("FPM_FC", "ifort");
-  core.exportVariable("FPM_CC", "icc");
-  core.exportVariable("FPM_CXX", "icpc");
-
   const resolvedVersion = await resolveInstalledVersion();
   core.info(`ifort ${resolvedVersion} installed successfully.`);
-  return resolvedVersion;
+  // The macOS HPC Kit DMG installs only the Fortran component
+  // (intel.oneapi.mac.ifort-compiler). Classic icc/icpc was never shipped on
+  // macOS, and the LLVM icx driver lives in the Intel oneAPI Base Kit (not
+  // installed here). The companion C/C++ compiler is therefore the system clang
+  // provided by the Xcode Command Line Tools.
+  return {
+    version: resolvedVersion,
+    fc: "ifort",
+    cc: "clang",
+    cxx: "clang++",
+  };
 }
 
 async function resolveInstalledVersion(): Promise<string> {

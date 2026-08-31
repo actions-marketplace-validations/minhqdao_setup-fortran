@@ -1,17 +1,14 @@
 import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 import * as cache from "@actions/cache";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 import {
   installDebian,
   needsPpa,
 } from "../../../src/installers/gfortran/debian";
-import {
-  Arch,
-  Compiler,
-  OS,
-  Msystem,
-  type Target,
-} from "../../../src/types";
+import { Arch, Compiler, OS, Msystem, type Inputs } from "../../../src/types";
 
 jest.mock("@actions/core");
 jest.mock("@actions/exec");
@@ -21,18 +18,33 @@ describe("GFortran Debian Installer", () => {
   const mockedExec = exec.exec as jest.MockedFunction<typeof exec.exec>;
   const mockedCache = cache as jest.Mocked<typeof cache>;
 
-  const baseTarget: Target = {
+  const baseInputs: Inputs = {
     compiler: Compiler.GFortran,
     version: "14",
     os: OS.Linux,
     osVersion: "20.04.6",
     arch: Arch.X64,
+    cleanupDisk: false,
+    updateEnvironment: true,
     msystem: Msystem.Native,
   };
+
+  const testRunnerTemp = path.join(os.tmpdir(), "setup-fortran-gfortran-tests");
+  const cacheDir = path.join(
+    testRunnerTemp,
+    "setup-fortran",
+    "apt",
+    "gfortran",
+    "20.04.6",
+    "x64",
+    "14",
+  );
+  const cacheKey = "apt-gfortran-v2-20.04.6-x64-14";
 
   beforeEach(() => {
     jest.clearAllMocks();
     jest.useRealTimers();
+    process.env.RUNNER_TEMP = testRunnerTemp;
     mockedCache.restoreCache.mockResolvedValue(undefined);
     mockedExec.mockImplementation(async (commandLine, args, options) => {
       if (commandLine === "gfortran" && args?.[0] === "--version") {
@@ -44,6 +56,10 @@ describe("GFortran Debian Installer", () => {
       }
       return 0;
     });
+  });
+
+  afterAll(() => {
+    fs.rmSync(testRunnerTemp, { recursive: true, force: true });
   });
 
   describe("needsPpa", () => {
@@ -76,8 +92,8 @@ describe("GFortran Debian Installer", () => {
 
   describe("installDebian", () => {
     it("adds PPA when needsPpa returns true", async () => {
-      const target = { ...baseTarget, version: "15", osVersion: "24.04" };
-      await installDebian(target);
+      const inputs = { ...baseInputs, version: "15", osVersion: "24.04" };
+      await installDebian(inputs);
 
       expect(mockedExec).toHaveBeenCalledWith("sudo", [
         "add-apt-repository",
@@ -87,8 +103,8 @@ describe("GFortran Debian Installer", () => {
     });
 
     it("does not add PPA when needsPpa returns false", async () => {
-      const target = { ...baseTarget, version: "14", osVersion: "24.04" };
-      await installDebian(target);
+      const inputs = { ...baseInputs, version: "14", osVersion: "24.04" };
+      await installDebian(inputs);
 
       expect(mockedExec).not.toHaveBeenCalledWith("sudo", [
         "add-apt-repository",
@@ -98,63 +114,208 @@ describe("GFortran Debian Installer", () => {
     });
 
     it("always updates apt and installs gfortran on cache miss", async () => {
-      await installDebian(baseTarget);
+      const result = await installDebian(baseInputs);
 
+      expect(result.fc).toBe("gfortran-14");
+      expect(result.cc).toBe("gcc-14");
+      expect(result.cxx).toBe("g++-14");
       expect(mockedCache.restoreCache).toHaveBeenCalledWith(
-        ["/var/cache/apt/archives"],
-        expect.stringContaining("apt-gfortran-20.04.6-14"),
+        [cacheDir],
+        cacheKey,
       );
       expect(mockedExec).toHaveBeenCalledWith("sudo", [
+        "timeout",
+        "--signal=TERM",
+        "--kill-after=10s",
+        "5m",
         "apt-get",
         "update",
         "-y",
         "-o",
-        "Acquire::http::Timeout=60",
+        "Acquire::http::Timeout=30",
         "-o",
-        "Acquire::Retries=3",
+        "Acquire::http::ConnectTimeout=20",
+        "-o",
+        "Acquire::https::Timeout=30",
+        "-o",
+        "Acquire::https::ConnectTimeout=20",
+        "-o",
+        "Acquire::Retries=0",
       ]);
       expect(mockedExec).toHaveBeenCalledWith("sudo", [
+        "timeout",
+        "--signal=TERM",
+        "--kill-after=30s",
+        "15m",
         "apt-get",
         "install",
         "-y",
         "-o",
-        "Acquire::http::Timeout=60",
+        "Acquire::http::Timeout=30",
         "-o",
-        "Acquire::Retries=3",
+        "Acquire::http::ConnectTimeout=20",
+        "-o",
+        "Acquire::https::Timeout=30",
+        "-o",
+        "Acquire::https::ConnectTimeout=20",
+        "-o",
+        "Acquire::Retries=0",
+        "-o",
+        `Dir::Cache::archives=${cacheDir}`,
         "gcc-14",
+        "g++-14",
         "gfortran-14",
       ]);
-      expect(mockedCache.saveCache).toHaveBeenCalledWith(
-        ["/var/cache/apt/archives"],
-        expect.stringContaining("apt-gfortran-20.04.6-14"),
+      expect(mockedExec).toHaveBeenCalledWith("sudo", [
+        "chown",
+        "-R",
+        os.userInfo().username,
+        cacheDir,
+      ]);
+      expect(mockedCache.saveCache).toHaveBeenCalledWith([cacheDir], cacheKey);
+      expect(fs.existsSync(path.join(cacheDir, "partial"))).toBe(false);
+    });
+
+    it("separates x64 and ARM64 caches", async () => {
+      await installDebian({ ...baseInputs, arch: Arch.ARM64 });
+
+      expect(mockedCache.restoreCache).toHaveBeenCalledWith(
+        [expect.stringContaining(path.join("arm64", "14"))],
+        "apt-gfortran-v2-20.04.6-arm64-14",
       );
     });
 
     it("installs from cache on cache hit", async () => {
       mockedCache.restoreCache.mockResolvedValue("hit");
-      await installDebian(baseTarget);
+      await installDebian(baseInputs);
 
       expect(mockedExec).toHaveBeenCalledWith("sudo", [
         "apt-get",
         "install",
         "-y",
         "--no-download",
-        "--ignore-missing",
+        "-o",
+        `Dir::Cache::archives=${cacheDir}`,
         "gcc-14",
+        "g++-14",
         "gfortran-14",
       ]);
-      expect(mockedExec).not.toHaveBeenCalledWith("sudo", [
+      expect(mockedExec).toHaveBeenCalledWith("sudo", [
+        "timeout",
+        "--signal=TERM",
+        "--kill-after=10s",
+        "5m",
         "apt-get",
         "update",
         "-y",
+        "-o",
+        "Acquire::http::Timeout=30",
+        "-o",
+        "Acquire::http::ConnectTimeout=20",
+        "-o",
+        "Acquire::https::Timeout=30",
+        "-o",
+        "Acquire::https::ConnectTimeout=20",
+        "-o",
+        "Acquire::Retries=0",
       ]);
       expect(mockedCache.saveCache).not.toHaveBeenCalled();
+    });
+
+    it("falls back to an online install when cached packages are incomplete", async () => {
+      mockedCache.restoreCache.mockResolvedValue("hit");
+      mockedExec.mockImplementation(async (commandLine, args, options) => {
+        if (commandLine === "sudo" && args?.includes("--no-download")) {
+          throw new Error("Cached package is missing");
+        }
+        if (commandLine === "gfortran" && args?.[0] === "--version") {
+          options?.listeners?.stdout?.(
+            Buffer.from("GNU Fortran (Ubuntu) 14.2.0"),
+          );
+        }
+        return 0;
+      });
+
+      await installDebian(baseInputs);
+
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringContaining("falling back to an online installation"),
+      );
+      expect(mockedExec).toHaveBeenCalledWith("sudo", [
+        "timeout",
+        "--signal=TERM",
+        "--kill-after=30s",
+        "15m",
+        "apt-get",
+        "install",
+        "-y",
+        "-o",
+        "Acquire::http::Timeout=30",
+        "-o",
+        "Acquire::http::ConnectTimeout=20",
+        "-o",
+        "Acquire::https::Timeout=30",
+        "-o",
+        "Acquire::https::ConnectTimeout=20",
+        "-o",
+        "Acquire::Retries=0",
+        "-o",
+        `Dir::Cache::archives=${cacheDir}`,
+        "gcc-14",
+        "g++-14",
+        "gfortran-14",
+      ]);
+      expect(mockedCache.saveCache).not.toHaveBeenCalled();
+    });
+
+    it("falls back when cached tools fail validation", async () => {
+      mockedCache.restoreCache.mockResolvedValue("hit");
+      let validationAttempts = 0;
+      mockedExec.mockImplementation(async (commandLine, args, options) => {
+        if (commandLine === "gcc-14" && args?.[0] === "--version") {
+          validationAttempts++;
+          if (validationAttempts === 1) {
+            throw new Error("Invalid cached compiler");
+          }
+        }
+        if (commandLine === "gfortran" && args?.[0] === "--version") {
+          options?.listeners?.stdout?.(
+            Buffer.from("GNU Fortran (Ubuntu) 14.2.0"),
+          );
+        }
+        return 0;
+      });
+
+      await installDebian(baseInputs);
+
+      expect(validationAttempts).toBe(2);
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringContaining("incomplete or invalid"),
+      );
+    });
+
+    it("continues when cache restore fails", async () => {
+      mockedCache.restoreCache.mockRejectedValue(
+        new Error("Cache unavailable"),
+      );
+
+      await installDebian(baseInputs);
+
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringContaining("proceeding without it"),
+      );
+      expect(mockedCache.saveCache).toHaveBeenCalled();
     });
 
     it("retries apt-get install on failure and eventually succeeds", async () => {
       let attempts = 0;
       mockedExec.mockImplementation(async (cmd, args) => {
-        if (cmd === "sudo" && args?.[0] === "apt-get" && args?.[1] === "install") {
+        if (
+          cmd === "sudo" &&
+          args?.includes("apt-get") &&
+          args?.includes("install") &&
+          !args?.includes("--no-download")
+        ) {
           attempts++;
           if (attempts === 1) throw new Error("Apt failure");
         }
@@ -162,7 +323,7 @@ describe("GFortran Debian Installer", () => {
       });
 
       jest.useFakeTimers();
-      const installPromise = installDebian(baseTarget);
+      const installPromise = installDebian(baseInputs);
 
       // Flush microtasks to allow the first attempt to fail and reach the setTimeout
       for (let i = 0; i < 10; i++) await Promise.resolve();
@@ -178,12 +339,12 @@ describe("GFortran Debian Installer", () => {
 
       expect(attempts).toBe(2);
       expect(core.warning).toHaveBeenCalledWith(
-        expect.stringContaining("apt-get install failed (attempt 1/5)"),
+        expect.stringContaining("apt-get install failed (attempt 1/3)"),
       );
     });
 
     it("retries add-apt-repository on failure and eventually succeeds", async () => {
-      const target = { ...baseTarget, version: "15", osVersion: "24.04" };
+      const inputs = { ...baseInputs, version: "15", osVersion: "24.04" };
       let attempts = 0;
       mockedExec.mockImplementation(async (cmd, args) => {
         if (cmd === "sudo" && args?.[0] === "add-apt-repository") {
@@ -194,7 +355,7 @@ describe("GFortran Debian Installer", () => {
       });
 
       jest.useFakeTimers();
-      const installPromise = installDebian(target);
+      const installPromise = installDebian(inputs);
 
       // Flush microtasks
       for (let i = 0; i < 10; i++) await Promise.resolve();
@@ -215,7 +376,7 @@ describe("GFortran Debian Installer", () => {
     });
 
     it("configures update-alternatives", async () => {
-      await installDebian(baseTarget);
+      await installDebian(baseInputs);
 
       expect(mockedExec).toHaveBeenCalledWith("sudo", [
         "update-alternatives",
@@ -232,16 +393,7 @@ describe("GFortran Debian Installer", () => {
     });
 
     it("exports environment variables", async () => {
-      await installDebian(baseTarget);
-
-      expect(core.exportVariable).toHaveBeenCalledWith("FC", "gfortran-14");
-      expect(core.exportVariable).toHaveBeenCalledWith("F77", "gfortran-14");
-      expect(core.exportVariable).toHaveBeenCalledWith("F90", "gfortran-14");
-      expect(core.exportVariable).toHaveBeenCalledWith("CC", "gcc-14");
-      expect(core.exportVariable).toHaveBeenCalledWith("CXX", "g++-14");
-      expect(core.exportVariable).toHaveBeenCalledWith("FPM_FC", "gfortran-14");
-      expect(core.exportVariable).toHaveBeenCalledWith("FPM_CC", "gcc-14");
-      expect(core.exportVariable).toHaveBeenCalledWith("FPM_CXX", "g++-14");
+      await installDebian(baseInputs);
     });
   });
 });

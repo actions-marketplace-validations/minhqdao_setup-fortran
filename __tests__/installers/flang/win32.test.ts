@@ -9,13 +9,14 @@ import {
   Compiler,
   OS,
   Msystem,
-  type Target,
+  type Inputs,
 } from "../../../src/types";
 
 jest.mock("@actions/core");
 jest.mock("@actions/exec");
 jest.mock("@actions/tool-cache");
 jest.mock("../../../src/setup_msys2");
+jest.mock("../../../src/verify_download");
 jest.mock("fs", () => ({
   ...jest.requireActual("fs"),
   existsSync: jest.fn(),
@@ -25,11 +26,19 @@ jest.mock("fs", () => ({
 
 describe("installWin32 (Flang)", () => {
   beforeAll(() => {
-    global.fetch = jest.fn().mockResolvedValue({
+    global.fetch = jest.fn().mockImplementation(async (input: string | URL) => ({
       ok: true,
       status: 200,
-      json: async () => [{ tag_name: "llvmorg-22.1.0", prerelease: false }],
-    } as unknown as Response);
+      json: async () =>
+        String(input).includes("/releases?")
+          ? [{ tag_name: "llvmorg-22.1.0", prerelease: false }]
+          : {
+              assets: [{
+                name: "LLVM-22.1.0-win64.exe",
+                digest: `sha256:${"a".repeat(64)}`,
+              }],
+            },
+    }) as unknown as Response);
   });
 
   afterEach(() => {
@@ -49,12 +58,14 @@ describe("installWin32 (Flang)", () => {
     typeof core.exportVariable
   >;
 
-  const baseTarget: Target = {
+  const baseInputs: Inputs = {
     compiler: Compiler.Flang,
     version: "22",
     os: OS.Windows,
     osVersion: "2022",
     arch: Arch.X64,
+  cleanupDisk: false,
+    updateEnvironment: true,
     msystem: Msystem.Native,
   };
 
@@ -81,10 +92,14 @@ describe("installWin32 (Flang)", () => {
     it("downloads and extracts LLVM installer", async () => {
       mockedTc.find.mockReturnValue("");
       mockedTc.downloadTool.mockResolvedValue("C:\\Temp\\llvm.exe");
+      mockedTc.extractZip.mockResolvedValue("C:\\Temp\\extracted");
       mockedTc.cacheDir.mockResolvedValue("C:\\Cache\\flang");
 
-      await installWin32(baseTarget);
+      const result = await installWin32(baseInputs);
 
+      expect(result.fc).toEqual(expect.stringContaining("flang.exe"));
+      expect(result.cc).toEqual(expect.stringContaining("clang.exe"));
+      expect(result.cxx).toEqual(expect.stringContaining("clang++.exe"));
       expect(mockedTc.downloadTool).toHaveBeenCalled();
       expect(mockedExec).toHaveBeenCalledWith(
         expect.stringContaining("7z.exe"),
@@ -96,23 +111,18 @@ describe("installWin32 (Flang)", () => {
     it("sets up MSVC libs and exports variables", async () => {
       mockedTc.find.mockReturnValue("C:\\Cache\\flang");
 
-      await installWin32(baseTarget);
+      await installWin32(baseInputs);
 
-      expect(mockedExportVariable).toHaveBeenCalledWith("FC", expect.stringContaining("flang.exe"));
       expect(mockedExportVariable).toHaveBeenCalledWith("LIB", expect.stringContaining("Cache"));
     });
   });
 
   describe("MSYS2", () => {
     it("calls setupMSYS2 and exports variables", async () => {
-      const target = { ...baseTarget, version: "latest", msystem: Msystem.UCRT64 };
-      await installWin32(target);
+      const inputs = { ...baseInputs, version: "latest", msystem: Msystem.UCRT64 };
+      await installWin32(inputs);
 
       expect(mockedSetupMSYS2).toHaveBeenCalledWith(Msystem.UCRT64, ["flang"]);
-      expect(mockedExportVariable).toHaveBeenCalledWith("FC", expect.stringContaining("flang.exe"));
-      expect(mockedExportVariable).toHaveBeenCalledWith("FPM_FC", expect.stringContaining("flang.exe"));
-      expect(mockedExportVariable).toHaveBeenCalledWith("FPM_CC", expect.stringContaining("clang.exe"));
-      expect(mockedExportVariable).toHaveBeenCalledWith("FPM_CXX", expect.stringContaining("clang++.exe"));
     });
   });
 });

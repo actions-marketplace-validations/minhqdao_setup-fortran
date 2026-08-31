@@ -4,18 +4,13 @@ import * as cache from "@actions/cache";
 import * as tc from "@actions/tool-cache";
 import * as fs from "fs";
 import { installDarwin } from "../../../src/installers/ifort/darwin";
-import {
-  Arch,
-  Compiler,
-  OS,
-  Msystem,
-  type Target,
-} from "../../../src/types";
+import { Arch, Compiler, OS, Msystem, type Inputs } from "../../../src/types";
 
 jest.mock("@actions/core");
 jest.mock("@actions/exec");
 jest.mock("@actions/cache");
 jest.mock("@actions/tool-cache");
+jest.mock("../../../src/verify_download");
 jest.mock("fs", () => ({
   ...jest.requireActual("fs"),
   existsSync: jest.fn(),
@@ -31,12 +26,14 @@ describe("installDarwin (ifort)", () => {
     typeof core.exportVariable
   >;
 
-  const baseTarget: Target = {
+  const baseInputs: Inputs = {
     compiler: Compiler.IFort,
     version: "2021.10",
     os: OS.MacOS,
     osVersion: "13",
     arch: Arch.X64,
+    cleanupDisk: false,
+    updateEnvironment: true,
     msystem: Msystem.Native,
   };
 
@@ -67,7 +64,7 @@ describe("installDarwin (ifort)", () => {
   it("restores from cache if available", async () => {
     mockedCache.restoreCache.mockResolvedValue("hit");
 
-    await installDarwin(baseTarget);
+    await installDarwin(baseInputs);
 
     expect(mockedCache.restoreCache).toHaveBeenCalled();
     expect(mockedTc.downloadTool).not.toHaveBeenCalled();
@@ -77,7 +74,7 @@ describe("installDarwin (ifort)", () => {
     mockedCache.restoreCache.mockResolvedValue(undefined);
     mockedTc.downloadTool.mockResolvedValue("/tmp/ifort.dmg");
 
-    await installDarwin(baseTarget);
+    await installDarwin(baseInputs);
 
     expect(mockedTc.downloadTool).toHaveBeenCalled();
     expect(mockedExec).toHaveBeenCalledWith("hdiutil", [
@@ -89,17 +86,68 @@ describe("installDarwin (ifort)", () => {
       "-nobrowse",
     ]);
     expect(mockedExec).toHaveBeenCalledWith("sudo", [
-      expect.stringContaining("install.sh"),
-      "--silent",
+      expect.stringContaining("bootstrapper"),
+      "-s",
+      "--action",
+      "install",
       "--eula",
       "accept",
+      "--ignore-errors",
+      "--components",
+      "intel.oneapi.mac.ifort-compiler",
     ]);
     expect(mockedCache.saveCache).toHaveBeenCalled();
   });
 
+  it("retries a transient bootstrapper failure", async () => {
+    mockedCache.restoreCache.mockResolvedValue(undefined);
+    mockedTc.downloadTool.mockResolvedValue("/tmp/ifort.dmg");
+    const timeoutSpy = jest
+      .spyOn(global, "setTimeout")
+      .mockImplementation((callback) => {
+        callback();
+        return 0 as unknown as NodeJS.Timeout;
+      });
+    let installerAttempts = 0;
+    mockedExec.mockImplementation(async (commandLine, args, options) => {
+      if (
+        commandLine === "sudo" &&
+        typeof args?.[0] === "string" &&
+        args[0].includes("bootstrapper")
+      ) {
+        installerAttempts++;
+        if (installerAttempts === 1) {
+          throw new Error("Cannot establish Internet connection");
+        }
+      }
+      if (commandLine === "ifort" && args?.[0] === "--version") {
+        options?.listeners?.stdout?.(
+          Buffer.from("ifort (IFORT) 2021.10.0 20230609"),
+        );
+      }
+      if (commandLine === "bash" && args?.[1]?.includes("setvars.sh")) {
+        options?.listeners?.stdout?.(
+          Buffer.from(
+            "PATH=/opt/intel/oneapi/compiler/latest/bin\nONEAPI_ROOT=/opt/intel/oneapi",
+          ),
+        );
+      }
+      return 0;
+    });
+
+    try {
+      await installDarwin(baseInputs);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+
+    expect(installerAttempts).toBe(2);
+    expect(mockedCache.saveCache).toHaveBeenCalled();
+  });
+
   it("throws error on ARM64", async () => {
-    const target = { ...baseTarget, arch: Arch.ARM64 };
-    await expect(installDarwin(target)).rejects.toThrow(
+    const inputs = { ...baseInputs, arch: Arch.ARM64 };
+    await expect(installDarwin(inputs)).rejects.toThrow(
       "No supported versions found for ifort on darwin (arm64)",
     );
   });
@@ -107,23 +155,22 @@ describe("installDarwin (ifort)", () => {
   it("exports environment variables", async () => {
     mockedCache.restoreCache.mockResolvedValue("hit");
 
-    await installDarwin(baseTarget);
+    await installDarwin(baseInputs);
 
     expect(mockedExportVariable).toHaveBeenCalledWith(
       "ONEAPI_ROOT",
       "/opt/intel/oneapi",
     );
-    expect(mockedExportVariable).toHaveBeenCalledWith("FC", "ifort");
-    expect(mockedExportVariable).toHaveBeenCalledWith("CC", "icc");
-    expect(mockedExportVariable).toHaveBeenCalledWith("CXX", "icpc");
-    expect(mockedExportVariable).toHaveBeenCalledWith("FPM_FC", "ifort");
-    expect(mockedExportVariable).toHaveBeenCalledWith("FPM_CC", "icc");
-    expect(mockedExportVariable).toHaveBeenCalledWith("FPM_CXX", "icpc");
   });
 
   it("resolves and returns the installed version", async () => {
     mockedCache.restoreCache.mockResolvedValue("hit");
-    const version = await installDarwin(baseTarget);
-    expect(version).toBe("ifort (IFORT) 2021.10.0 20230609");
+    const result = await installDarwin(baseInputs);
+    expect(result).toEqual({
+      version: "ifort (IFORT) 2021.10.0 20230609",
+      fc: "ifort",
+      cc: "clang",
+      cxx: "clang++",
+    });
   });
 });

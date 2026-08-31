@@ -1,9 +1,12 @@
 import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 import * as fs from "fs";
-import { Arch } from "../../types";
+import * as os from "os";
+import * as path from "path";
+import { Arch, type InstallationResult } from "../../types";
 import { resolveVersion } from "../../resolve_version";
-import type { Target } from "../../types";
+import type { Inputs } from "../../types";
+import { verifySha256 } from "../../verify_download";
 
 // Make sure the versions are always in descending order. The first one will be
 // used as the default if no version was specified by the user.
@@ -23,6 +26,90 @@ const SUPPORTED_VERSIONS = {
   [Arch.X64]: ["22", "21", "20", "19", "18", "17", "16"],
   [Arch.ARM64]: ["22", "21", "20", "19", "18", "17"],
 } as const satisfies Record<Arch, readonly string[]>;
+
+const LLVM_APT_KEY_SHA256 =
+  "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d";
+const APT_NETWORK_OPTIONS = [
+  "-o",
+  "Acquire::ForceIPv4=true",
+  "-o",
+  "Acquire::Retries=0",
+  "-o",
+  "Acquire::http::Timeout=10",
+  "-o",
+  "Acquire::https::Timeout=10",
+];
+
+function ubuntuCodename(osVersion: string): string {
+  if (osVersion.includes("24.04") || osVersion.includes("ubuntu24")) {
+    return "noble";
+  }
+  if (osVersion.includes("22.04") || osVersion.includes("ubuntu22")) {
+    return "jammy";
+  }
+  throw new Error(
+    `Flang is only supported on Ubuntu 22.04 and 24.04 (got: ${osVersion}).`,
+  );
+}
+
+async function configureLlvmAptRepository(
+  version: string,
+  osVersion: string,
+): Promise<void> {
+  const codename = ubuntuCodename(osVersion);
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "setup-fortran-llvm-"));
+  const downloadedKey = path.join(tempDir, "llvm-snapshot.gpg.key");
+  const keyring = path.join(tempDir, "llvm-snapshot.gpg");
+  const sourceList = path.join(tempDir, "llvm.list");
+
+  try {
+    await exec.exec("curl", [
+      "-4",
+      "-fsSL",
+      "--connect-timeout",
+      "10",
+      "--max-time",
+      "60",
+      "--retry",
+      "3",
+      "--retry-delay",
+      "5",
+      "-o",
+      downloadedKey,
+      "https://apt.llvm.org/llvm-snapshot.gpg.key",
+    ]);
+    await verifySha256(downloadedKey, LLVM_APT_KEY_SHA256);
+    await exec.exec("gpg", [
+      "--dearmor",
+      "--yes",
+      "--output",
+      keyring,
+      downloadedKey,
+    ]);
+
+    fs.writeFileSync(
+      sourceList,
+      `deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${version} main\n`,
+    );
+
+    await exec.exec("sudo", [
+      "install",
+      "-m",
+      "0644",
+      keyring,
+      "/usr/share/keyrings/llvm-snapshot.gpg",
+    ]);
+    await exec.exec("sudo", [
+      "install",
+      "-m",
+      "0644",
+      sourceList,
+      "/etc/apt/sources.list.d/llvm.list",
+    ]);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
 
 // Returns the name of the canonical flang binary for a given major version.
 // This reflects the upstream rename from `flang-new` to `flang` in LLVM 20.
@@ -66,46 +153,45 @@ function resolveFlangBinaryPath(major: number, version: string): string {
   );
 }
 
-export async function installDebian(target: Target): Promise<string> {
-  const version = resolveVersion(target, SUPPORTED_VERSIONS);
+export async function installDebian(
+  inputs: Inputs,
+): Promise<InstallationResult> {
+  const version = resolveVersion(inputs, SUPPORTED_VERSIONS);
   const major = parseInt(version, 10);
 
-  core.info(`Installing Flang ${version} on Linux (${target.arch})...`);
+  core.info(`Installing Flang ${version} on Linux (${inputs.arch})...`);
 
-  core.info("Fixing apt mirror to avoid Azure mirror timeouts...");
-  await exec.exec("sudo", [
-    "sed",
-    "-i",
-    "s|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g",
-    "/etc/apt/sources.list",
-  ]);
-
-  core.info(`Adding LLVM ${version} apt repository via apt.llvm.org...`);
-  await exec.exec("bash", [
-    "-c",
-    [
-      `curl -fsSL --retry 3 --retry-delay 15 https://apt.llvm.org/llvm.sh`,
-      `| sudo bash -s -- ${version}`,
-    ].join(" "),
-  ]);
+  core.info(`Adding the verified LLVM ${version} apt repository...`);
+  await configureLlvmAptRepository(version, inputs.osVersion);
+  await aptGetUpdateWithRetry();
 
   const pkgName = `flang-${version}`;
 
-  core.info(`Installing apt package ${pkgName} with libomp-${version}-dev...`);
+  core.info(
+    `Installing apt package ${pkgName} with LLVM runtime dependencies...`,
+  );
   await exec.exec("sudo", [
+    "timeout",
+    "--signal=TERM",
+    "--kill-after=30s",
+    "15m",
     "apt-get",
     "install",
     "-y",
+    ...APT_NETWORK_OPTIONS,
+    // The LLVM apt `flang-N` package does not declare `clang-N` as a
+    // dependency (unlike Ubuntu-archive flang-17/18 on noble, which pull it
+    // in transitively). flang links against clang as its host C/C++ compiler
+    // and the action advertises it as $CC/$CXX, so it must be installed
+    // explicitly — otherwise the companion-compiler verification fails.
+    `clang-${version}`,
     pkgName,
     `libomp-${version}-dev`,
+    `libclang-rt-${version}-dev`,
   ]);
 
   const binaryPath = resolveFlangBinaryPath(major, version);
 
-  // Register the binary under the generic `flang` name so users can always
-  // call `flang` regardless of which LLVM major is installed.
-  // Skip if the resolved path is already /usr/bin/flang — update-alternatives
-  // forbids registering a file as its own alternative.
   if (binaryPath !== "/usr/bin/flang") {
     core.info(
       `Registering update-alternatives: /usr/bin/flang -> ${binaryPath}`,
@@ -120,25 +206,13 @@ export async function installDebian(target: Target): Promise<string> {
     ]);
   }
 
-  // Add the llvm bin dir to PATH so versioned tools (clang-22, etc.) are
-  // reachable in subsequent steps without qualification.
   const llvmBinDir = `/usr/lib/llvm-${version}/bin`;
   if (fs.existsSync(llvmBinDir)) {
     core.addPath(llvmBinDir);
   }
 
-  core.exportVariable("FC", `${flangBinaryName(major)}-${version}`);
-  core.exportVariable("CC", `clang-${version}`);
-  core.exportVariable("CXX", `clang++-${version}`);
-  core.exportVariable("FPM_FC", `${flangBinaryName(major)}-${version}`);
-  core.exportVariable("FPM_CC", `clang-${version}`);
-  core.exportVariable("FPM_CXX", `clang++-${version}`);
   core.exportVariable("FLANG_VERSION", major);
 
-  // Set LIBRARY_PATH so the Fortran runtime libraries are findable at link
-  // time. This is particularly important for LLVM 15/16 where the runtime
-  // libs (libFortranRuntime, libFortranDecimal, etc.) are not in the default
-  // linker search path.
   const llvmLibDir = `/usr/lib/llvm-${version}/lib`;
   if (fs.existsSync(llvmLibDir)) {
     const existing = process.env.LIBRARY_PATH ?? "";
@@ -148,14 +222,62 @@ export async function installDebian(target: Target): Promise<string> {
     );
   }
 
-  const resolvedVersion = await resolveInstalledVersion();
+  const result = {
+    version: await resolveInstalledVersion(
+      `${flangBinaryName(major)}-${version}`,
+    ),
+    fc: `${flangBinaryName(major)}-${version}`,
+    // Reference the unversioned clang/clang++ shipped inside the LLVM install
+    // dir (always present once `clang-N` is installed) rather than the
+    // /usr/bin clang-N symlinks. Those symlinks compile to different versioned
+    // names across apt sources — Ubuntu archive uses `clang++-N` (dash) while
+    // apt.llvm.org uses `clang++N` (no dash) — so a single versioned cxx name
+    // cannot satisfy both. The absolute path is repo-agnostic and matches the
+    // darwin installer.
+    cc: `${llvmBinDir}/clang`,
+    cxx: `${llvmBinDir}/clang++`,
+  };
+  const resolvedVersion = result.version;
   core.info(`Flang ${resolvedVersion} installed successfully.`);
-  return resolvedVersion;
+  return result;
 }
 
-async function resolveInstalledVersion(): Promise<string> {
-  const fc = process.env.FC;
-  if (!fc) throw new Error("FC is not set");
+async function aptGetUpdateWithRetry(maxAttempts = 3): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const exitCode = await exec.exec(
+      "sudo",
+      [
+        "timeout",
+        "--signal=TERM",
+        "--kill-after=10s",
+        "5m",
+        "apt-get",
+        "update",
+        "-y",
+        ...APT_NETWORK_OPTIONS,
+      ],
+      { ignoreReturnCode: true },
+    );
+
+    if (exitCode === 0) return;
+
+    if (attempt === maxAttempts) {
+      throw new Error(
+        `apt-get update failed after ${maxAttempts.toString()} attempts with exit code ${exitCode.toString()}.`,
+      );
+    }
+
+    const delaySeconds = attempt * 10;
+
+    core.warning(
+      `apt-get update failed (attempt ${attempt.toString()}/${maxAttempts.toString()}), retrying in ${delaySeconds.toString()}s...`,
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, delaySeconds * 1000));
+  }
+}
+
+async function resolveInstalledVersion(fc: string): Promise<string> {
   let output = "";
   await exec.exec(fc, ["--version"], {
     listeners: {

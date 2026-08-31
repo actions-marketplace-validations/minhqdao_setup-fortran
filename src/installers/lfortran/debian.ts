@@ -1,11 +1,18 @@
 import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 import * as fs from "fs";
-import * as os from "os";
 import * as path from "path";
-import { Arch } from "../../types";
+import { Arch, OS, type InstallationResult } from "../../types";
 import { resolveVersion } from "../../resolve_version";
-import type { Target } from "../../types";
+import type { Inputs } from "../../types";
+import { miniforgeInstaller as resolveMiniforgeInstaller } from "../../miniforge";
+import { verifySha256 } from "../../verify_download";
+import {
+  createInstallerTempDir,
+  isReusableLFortranEnvironment,
+  lfortranEnvironment,
+  resetLFortranEnvironment,
+} from "../../lfortran_environment";
 
 // Make sure the versions are always in descending order. The first one will be
 // used as the default if no version was specified by the user.
@@ -18,6 +25,7 @@ import type { Target } from "../../types";
 //   - The binary is always named `lfortran` regardless of version.
 const SUPPORTED_VERSIONS = {
   [Arch.X64]: [
+    "0.64.0",
     "0.63.0",
     "0.62.0",
     "0.61.0",
@@ -33,83 +41,83 @@ const SUPPORTED_VERSIONS = {
 //
 // We avoid installing into $CONDA_PREFIX or any pre-existing conda environment
 // to prevent interference with other runner toolchains.
-export async function installDebian(target: Target): Promise<string> {
-  if (target.arch === Arch.ARM64) {
+export async function installDebian(
+  inputs: Inputs,
+): Promise<InstallationResult> {
+  if (inputs.arch === Arch.ARM64) {
     throw new Error(
       `LFortran is not available for Linux ARM64 on conda-forge. ` +
         `See https://anaconda.org/conda-forge/lfortran for supported platforms.`,
     );
   }
 
-  const version = resolveVersion(target, SUPPORTED_VERSIONS);
+  const version = resolveVersion(inputs, SUPPORTED_VERSIONS);
 
-  core.info(`Installing LFortran ${version} on Linux (${target.arch})...`);
+  core.info(`Installing LFortran ${version} on Linux (${inputs.arch})...`);
 
-  // Install Miniforge into a dedicated prefix under the runner's temp dir.
-  // Using a fixed path makes it easy to add to PATH later.
-  const condaPrefix = path.join(os.tmpdir(), "lfortran-conda");
-  const miniforgeInstaller = path.join(os.tmpdir(), "miniforge.sh");
+  const environment = lfortranEnvironment(inputs, version);
+  const miniforge = resolveMiniforgeInstaller(OS.Linux, inputs.arch);
+  if (await isReusableLFortranEnvironment(environment, version)) {
+    core.info(`Reusing LFortran ${version} from ${environment.envPrefix}.`);
+  } else {
+    resetLFortranEnvironment(environment);
+    const tempDir = createInstallerTempDir();
+    const miniforgeInstaller = path.join(tempDir, "miniforge.sh");
+    try {
+      core.info(`Downloading pinned Miniforge from ${miniforge.url}...`);
+      await exec.exec("curl", [
+        "-fsSL",
+        "--retry",
+        "3",
+        "--retry-delay",
+        "15",
+        "-o",
+        miniforgeInstaller,
+        miniforge.url,
+      ]);
+      await verifySha256(miniforgeInstaller, miniforge.sha256);
+      await exec.exec("bash", [
+        miniforgeInstaller,
+        "-b",
+        "-p",
+        environment.miniforgePrefix,
+      ]);
+      await exec.exec(environment.conda, [
+        "create",
+        "-y",
+        "-p",
+        environment.envPrefix,
+        "-c",
+        "conda-forge",
+        "--strict-channel-priority",
+        `lfortran==${version}`,
+      ]);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
 
-  const miniforgeUrl = `https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh`;
-
-  core.info(`Downloading Miniforge from ${miniforgeUrl}...`);
-  await exec.exec("curl", [
-    "-fsSL",
-    "--retry",
-    "3",
-    "--retry-delay",
-    "15",
-    "-o",
-    miniforgeInstaller,
-    miniforgeUrl,
-  ]);
-
-  core.info(`Installing Miniforge to ${condaPrefix}...`);
-  await exec.exec("bash", [
-    miniforgeInstaller,
-    "-b", // batch mode, no interactive prompts
-    "-p",
-    condaPrefix,
-  ]);
-
-  // Point conda at conda-forge only, to avoid the default channel.
-  const condaBin = path.join(condaPrefix, "bin", "conda");
-  await exec.exec(condaBin, ["config", "--set", "channel_priority", "strict"]);
-
-  core.info(`Installing lfortran==${version} from conda-forge...`);
-  await exec.exec(condaBin, [
-    "install",
-    "-y",
-    "-c",
-    "conda-forge",
-    `lfortran==${version}`,
-  ]);
-
-  // The lfortran binary lives in the conda prefix's bin directory.
-  const lfortranBinDir = path.join(condaPrefix, "bin");
-  const lfortranBin = path.join(lfortranBinDir, "lfortran");
-
-  if (!fs.existsSync(lfortranBin)) {
+  if (!fs.existsSync(environment.lfortran)) {
     throw new Error(
-      `lfortran binary not found at expected path: ${lfortranBin}`,
+      `lfortran binary not found at expected path: ${environment.lfortran}`,
     );
   }
 
-  core.info(`Found lfortran binary at: ${lfortranBin}`);
+  core.addPath(environment.binDir);
+  core.exportVariable(
+    "LFORTRAN_OMP_LIB_DIR",
+    path.join(environment.envPrefix, "lib"),
+  );
 
-  core.addPath(lfortranBinDir);
-
-  core.exportVariable("FC", "lfortran");
-  core.exportVariable("CC", "clang");
-  core.exportVariable("CXX", "clang++");
-  core.exportVariable("FPM_FC", "lfortran");
-  core.exportVariable("FPM_CC", "clang");
-  core.exportVariable("FPM_CXX", "clang++");
-  core.exportVariable("LFORTRAN_OMP_LIB_DIR", path.join(condaPrefix, "lib"));
-
-  const resolvedVersion = await resolveInstalledVersion(lfortranBin);
+  const resolvedVersion = await resolveInstalledVersion(environment.lfortran);
   core.info(`LFortran ${resolvedVersion} installed successfully.`);
-  return resolvedVersion;
+  const result = {
+    version: resolvedVersion,
+    fc: "lfortran",
+    cc: "clang",
+    cxx: "clang++",
+  };
+  return result;
 }
 
 async function resolveInstalledVersion(binaryPath: string): Promise<string> {

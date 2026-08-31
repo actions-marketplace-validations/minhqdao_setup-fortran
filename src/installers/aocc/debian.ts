@@ -1,16 +1,19 @@
 import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 import * as cache from "@actions/cache";
+import * as tc from "@actions/tool-cache";
 import * as os from "os";
 import * as path from "path";
 import * as fs from "fs";
-import { Arch } from "../../types";
+import { Arch, type InstallationResult } from "../../types";
 import { resolveVersion } from "../../resolve_version";
-import type { Target } from "../../types";
+import type { Inputs } from "../../types";
 
-// Make sure that the "latest" version is listed first. If the user does not
-// specify a version, the latest will be installed by default.
 const AOCC_RELEASES = [
+  {
+    version: "5.2",
+    sha256: "10e8287be61d0181caf6bf00603a15b143ec79a5010f3fb7642036cc08763cb3",
+  },
   {
     version: "5.1",
     sha256: "42f9ed0713a8fe269d5a5b40b1992a5380ff59b4441e58d38eb9f27df5bfe6df",
@@ -48,8 +51,8 @@ function getReleaseMetadata(version: string): AoccMetadata {
     throw new Error(`AOCC version ${version} is not defined in AOCC_RELEASES.`);
   }
 
-  const fullVersion = `${version}.0`; // e.g., "5.1" -> "5.1.0"
-  const urlVersion = version.replace(".", "-"); // e.g., "5.1" -> "5-1"
+  const fullVersion = `${version}.0`;
+  const urlVersion = version.replace(".", "-");
   const deb = `aocc-compiler-${fullVersion}_1_amd64.deb`;
 
   return {
@@ -60,36 +63,33 @@ function getReleaseMetadata(version: string): AoccMetadata {
   };
 }
 
-export async function installDebian(target: Target): Promise<string> {
-  const version = resolveVersion(target, SUPPORTED_VERSIONS);
+export async function installDebian(
+  inputs: Inputs,
+): Promise<InstallationResult> {
+  const version = resolveVersion(inputs, SUPPORTED_VERSIONS, {
+    stripPatchZero: true,
+  });
   const metadata = getReleaseMetadata(version);
 
-  core.info(`Installing AOCC ${version} on Linux (${target.arch})...`);
+  core.info(`Installing AOCC ${version} on Linux (${inputs.arch})...`);
 
-  const cacheKey = `aocc-${version}-${target.arch}-${target.osVersion}`;
+  const cacheKey = `aocc-${version}-${inputs.arch}-${inputs.osVersion}`;
   const tempInstallDir = path.join(os.homedir(), ".aocc-cache");
   const cacheHit = await cache.restoreCache([tempInstallDir], cacheKey);
 
   if (cacheHit) {
     core.info("Restored from cache, moving to /opt...");
     await exec.exec("sudo", ["mkdir", "-p", "/opt/AMD"]);
+    await exec.exec("sudo", ["rm", "-rf", metadata.installDir]);
     await exec.exec("sudo", ["mv", tempInstallDir, metadata.installDir]);
   } else if (!fs.existsSync(metadata.installDir)) {
     const debPath = path.join(os.tmpdir(), metadata.deb);
 
     core.info(`Downloading AOCC ${version} from ${metadata.url}...`);
-    await exec.exec("curl", [
-      "-fSL",
-      "--retry",
-      "3",
-      "--retry-delay",
-      "15",
-      "--user-agent",
-      "Mozilla/5.0",
-      "-o",
-      debPath,
-      metadata.url,
-    ]);
+    // Use tool-cache for resilient HTTP downloading with headers and retries
+    await tc.downloadTool(metadata.url, debPath, undefined, {
+      "User-Agent": "Mozilla/5.0",
+    });
 
     core.info(`Verifying checksum...`);
     await exec.exec("bash", [
@@ -102,7 +102,8 @@ export async function installDebian(target: Target): Promise<string> {
     await exec.exec("sudo", ["apt-get", "install", "-f", "-y"]);
 
     core.info(`Saving AOCC ${version} to cache...`);
-    await exec.exec("sudo", ["cp", "-r", metadata.installDir, tempInstallDir]);
+    await exec.exec("sudo", ["mkdir", "-p", tempInstallDir]);
+    await exec.exec("sudo", ["cp", "-rT", metadata.installDir, tempInstallDir]);
     await exec.exec("sudo", [
       "chown",
       "-R",
@@ -138,20 +139,26 @@ export async function installDebian(target: Target): Promise<string> {
     }
   }
 
-  core.addPath(path.join(metadata.installDir, "bin"));
-  core.exportVariable("FC", "flang");
-  core.exportVariable("CC", "clang");
-  core.exportVariable("CXX", "clang++");
-  core.exportVariable("FPM_FC", "flang");
-  core.exportVariable("FPM_CC", "clang");
-  core.exportVariable("FPM_CXX", "clang++");
+  const binDir = path.join(metadata.installDir, "bin");
+  core.addPath(binDir);
 
-  return await resolveInstalledVersion();
+  // Update process.env.PATH so flang can be called in this process
+  process.env.PATH = `${binDir}:${process.env.PATH ?? ""}`;
+
+  const resolvedVersion = await resolveInstalledVersion(binDir);
+  const result = {
+    version: resolvedVersion,
+    fc: "flang",
+    cc: "clang",
+    cxx: "clang++",
+  };
+  return result;
 }
 
-async function resolveInstalledVersion(): Promise<string> {
+async function resolveInstalledVersion(binDir: string): Promise<string> {
   let output = "";
-  await exec.exec("flang", ["--version"], {
+  const flangBinary = path.join(binDir, "flang");
+  await exec.exec(flangBinary, ["--version"], {
     listeners: {
       stdout: (data: Buffer) => {
         output += data.toString();

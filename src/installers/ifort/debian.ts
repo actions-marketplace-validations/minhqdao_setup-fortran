@@ -2,8 +2,12 @@ import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 import * as cache from "@actions/cache";
 import * as fs from "fs";
-import { Arch, type Target } from "../../types";
+import { Arch, type InstallationResult, type Inputs } from "../../types";
 import { resolveVersion } from "../../resolve_version";
+import {
+  saveCompilerCache,
+  validateRestoredCompilerCache,
+} from "../../cache_validation";
 
 // Make sure the versions are always in descending order. The first one will be
 // used as the default if no version was specified by the user.
@@ -16,12 +20,14 @@ const IFORT_BUNDLES = [
   { ifort: "2021.10", bundle: "2023.2.4" },
   { ifort: "2021.9", bundle: "2023.1.0" },
   { ifort: "2021.8", bundle: "2023.0.0" },
+  { ifort: "2021.7.1", bundle: "2022.2.1" },
   { ifort: "2021.7", bundle: "2022.2.0" },
   { ifort: "2021.6", bundle: "2022.1.0" },
   { ifort: "2021.5", bundle: "2022.0.2" },
   { ifort: "2021.4", bundle: "2021.4.0" },
   { ifort: "2021.3", bundle: "2021.3.0" },
   { ifort: "2021.2", bundle: "2021.2.0" },
+  { ifort: "2021.1.2", bundle: "2021.1.2" },
   { ifort: "2021.1", bundle: "2021.1.2" },
 ] as const;
 
@@ -30,8 +36,25 @@ const SUPPORTED_VERSIONS = {
   [Arch.ARM64]: undefined,
 } as const satisfies Record<Arch, readonly string[] | undefined>;
 
-export async function installDebian(target: Target): Promise<string> {
-  const version = resolveVersion(target, SUPPORTED_VERSIONS);
+const APT_TIMEOUT_OPTS: string[] = [
+  "-o",
+  "Acquire::http::Timeout=30",
+  "-o",
+  "Acquire::http::ConnectTimeout=20",
+  "-o",
+  "Acquire::https::Timeout=30",
+  "-o",
+  "Acquire::https::ConnectTimeout=20",
+  "-o",
+  "Acquire::Retries=0",
+];
+
+const WGET_TIMEOUT_ARGS = ["--timeout=30", "--connect-timeout=20", "--tries=3"];
+
+export async function installDebian(
+  inputs: Inputs,
+): Promise<InstallationResult> {
+  const version = resolveVersion(inputs, SUPPORTED_VERSIONS);
 
   const entry = IFORT_BUNDLES.find((m) => m.ifort === version);
   if (!entry) {
@@ -47,36 +70,36 @@ export async function installDebian(target: Target): Promise<string> {
     fs.mkdirSync(ONEAPI_ROOT, { recursive: true });
   }
 
-  const cacheKey = `oneapi-ifort-${bundle}`;
+  const cacheKey = `oneapi-ifort-validated-v1-${inputs.arch}-${bundle}`;
   const cacheHit = await cache.restoreCache(ONEAPI_CACHE_PATHS, cacheKey);
+  const setVarsScript = `${ONEAPI_ROOT}/setvars.sh`;
+  const cacheValid = cacheHit
+    ? await validateRestoredCompilerCache(
+        `ifort ${version}`,
+        [setVarsScript],
+        "bash",
+        ["-c", `source "${setVarsScript}" --force && ifort --version`],
+      )
+    : false;
 
-  if (!cacheHit) {
+  if (!cacheValid) {
+    if (cacheHit) {
+      await exec.exec("sudo", ["rm", "-rf", ONEAPI_ROOT]);
+      await exec.exec("sudo", ["mkdir", "-p", ONEAPI_ROOT]);
+    }
     core.info("Adding Intel oneAPI apt repository...");
-    await exec.exec("bash", [
-      "-c",
-      [
-        `wget -O- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB`,
-        `| gpg --dearmor`,
-        `| sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg > /dev/null`,
-      ].join(" "),
-    ]);
+    await addOneApiAptRepo();
     await exec.exec("bash", [
       "-c",
       `echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneAPI.list`,
     ]);
 
-    await exec.exec("sudo", [
-      "apt-get",
-      "update",
-      "-y",
-      "-o",
-      "Acquire::http::Timeout=60",
-      "-o",
-      "Acquire::Retries=3",
-    ]);
+    await aptGetUpdateWithRetry();
 
     // The versioned package names follow the intel-oneapi-compiler-<component>-<version> scheme.
-    // Because ifort only exists in <=2023, the C++ package is always the classic variant.
+    // Intel oneAPI 2024+ bundles ship the LLVM-based dpcpp-cpp package, which provides
+    // the icx/icpx C/C++ drivers; earlier bundles (<=2023) ship dpcpp-cpp-and-cpp-classic,
+    // which also provides classic icc/icpc.
     const fortranPkg = `intel-oneapi-compiler-fortran-${bundle}`;
     const cppPkgBase = bundle.startsWith("2024")
       ? "intel-oneapi-compiler-dpcpp-cpp"
@@ -84,21 +107,13 @@ export async function installDebian(target: Target): Promise<string> {
     const cppPkg = `${cppPkgBase}-${bundle}`;
 
     core.info(`Installing apt packages ${fortranPkg} and ${cppPkg}...`);
-    await exec.exec("sudo", [
-      "apt-get",
-      "install",
-      "-y",
-      "--no-install-recommends",
-      fortranPkg,
-      cppPkg,
-    ]);
+    await aptGetInstallWithRetry([fortranPkg, cppPkg]);
 
-    await cache.saveCache(ONEAPI_CACHE_PATHS, cacheKey);
+    await saveCompilerCache(ONEAPI_CACHE_PATHS, cacheKey);
   } else {
     core.info(`Cache hit for ${cacheKey}, skipping installation...`);
   }
 
-  const setVarsScript = "/opt/intel/oneapi/setvars.sh";
   core.info(`Sourcing ${setVarsScript} and exporting environment...`);
 
   let envOutput = "";
@@ -137,16 +152,41 @@ export async function installDebian(target: Target): Promise<string> {
     );
   }
 
-  core.exportVariable("FC", "ifort");
-  core.exportVariable("CC", "icc");
-  core.exportVariable("CXX", "icpc");
-  core.exportVariable("FPM_FC", "ifort");
-  core.exportVariable("FPM_CC", "icc");
-  core.exportVariable("FPM_CXX", "icpc");
-
   const resolvedVersion = await resolveInstalledVersion();
   core.info(`ifort ${resolvedVersion} installed successfully.`);
-  return resolvedVersion;
+  // Intel oneAPI 2024+ bundles ship the LLVM-based C/C++ drivers (icx/icpx)
+  // instead of the classic icc/icpc, which were discontinued. Earlier bundles
+  // (<=2023) still provide classic icc/icpc alongside icx.
+  const bundleIs2024 = bundle.startsWith("2024");
+  const result = {
+    version: resolvedVersion,
+    fc: "ifort",
+    cc: bundleIs2024 ? "icx" : "icc",
+    cxx: bundleIs2024 ? "icpx" : "icpc",
+  };
+  return result;
+}
+
+async function addOneApiAptRepo(maxAttempts = 3): Promise<void> {
+  const cmd = [
+    "set -o pipefail;",
+    `wget ${WGET_TIMEOUT_ARGS.join(" ")} -O- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB`,
+    "| gpg --dearmor",
+    "| sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg > /dev/null",
+  ].join(" ");
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await exec.exec("bash", ["-c", cmd]);
+      return;
+    } catch (err) {
+      if (attempt === maxAttempts) throw err;
+      core.warning(
+        `Fetching Intel oneAPI GPG key failed (attempt ${String(attempt)}/${String(maxAttempts)}), retrying in ${(attempt * 10).toString()}s...`,
+      );
+      await new Promise((res) => setTimeout(res, attempt * 10_000));
+    }
+  }
 }
 
 async function resolveInstalledVersion(): Promise<string> {
@@ -161,4 +201,75 @@ async function resolveInstalledVersion(): Promise<string> {
   // ifort --version often prints a multi-line copyright header.
   // We grab just the first line which contains the actual version string.
   return output.trim().split("\n")[0];
+}
+
+async function aptGetUpdateWithRetry(maxAttempts = 3): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let output = "";
+    await exec.exec(
+      "sudo",
+      [
+        "timeout",
+        "--signal=TERM",
+        "--kill-after=10s",
+        "5m",
+        "apt-get",
+        "update",
+        "-y",
+        ...APT_TIMEOUT_OPTS,
+      ],
+      {
+        listeners: {
+          stdout: (data: Buffer) => {
+            output += data.toString();
+          },
+          stderr: (data: Buffer) => {
+            output += data.toString();
+          },
+        },
+      },
+    );
+
+    const intelFetchFailed =
+      output.includes("Failed to fetch") &&
+      output.includes("apt.repos.intel.com");
+    if (!intelFetchFailed) return;
+
+    if (attempt === maxAttempts) {
+      throw new Error("Failed to fetch the Intel oneAPI apt repository index.");
+    }
+    core.warning(
+      `Intel oneAPI apt repository unreachable (attempt ${String(attempt)}/${String(maxAttempts)}), retrying in ${(attempt * 10).toString()}s...`,
+    );
+    await new Promise((res) => setTimeout(res, attempt * 10_000));
+  }
+}
+
+async function aptGetInstallWithRetry(
+  packages: string[],
+  maxAttempts = 3,
+): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await exec.exec("sudo", [
+        "timeout",
+        "--signal=TERM",
+        "--kill-after=30s",
+        "15m",
+        "apt-get",
+        "install",
+        "-y",
+        ...APT_TIMEOUT_OPTS,
+        "--no-install-recommends",
+        ...packages,
+      ]);
+      return;
+    } catch (err) {
+      if (attempt === maxAttempts) throw err;
+      core.warning(
+        `apt-get install failed (attempt ${String(attempt)}/${String(maxAttempts)}), retrying in ${(attempt * 10).toString()}s...`,
+      );
+      await new Promise((res) => setTimeout(res, attempt * 10_000));
+    }
+  }
 }

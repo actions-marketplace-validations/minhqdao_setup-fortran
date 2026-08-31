@@ -2,11 +2,22 @@ import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 import * as cache from "@actions/cache";
 import * as tc from "@actions/tool-cache";
-import { Arch, Msystem, type Target } from "../../types";
+import {
+  Arch,
+  Msystem,
+  type InstallationResult,
+  type Inputs,
+} from "../../types";
 import { resolveWindowsVersion } from "../../resolve_version";
 import * as fs from "fs";
 import * as os from "os";
 import path from "path";
+import { addMsvcBinFromPath } from "../../setup_msvc";
+import { verifyIntelAuthenticode } from "../../verify_download";
+import {
+  saveCompilerCache,
+  validateRestoredCompilerCache,
+} from "../../cache_validation";
 
 // ifort (Intel Fortran Compiler Classic) was discontinued in 2024.
 // Only legacy versions (2023 and earlier) are listed here.
@@ -62,8 +73,10 @@ const SUPPORTED_VERSIONS = {
 const ONEAPI_ROOT = "C:\\Program Files (x86)\\Intel\\oneAPI";
 const SETVARS_BAT = `${ONEAPI_ROOT}\\setvars.bat`;
 
-export async function installWin32(target: Target): Promise<string> {
-  const version = resolveWindowsVersion(target, SUPPORTED_VERSIONS);
+export async function installWin32(
+  inputs: Inputs,
+): Promise<InstallationResult> {
+  const version = resolveWindowsVersion(inputs, SUPPORTED_VERSIONS);
 
   const release = IFORT_RELEASES.find((r) => r.version === version);
   if (!release) {
@@ -73,9 +86,9 @@ export async function installWin32(target: Target): Promise<string> {
     );
   }
 
-  core.info(`Installing ifort ${version} on Windows (${target.arch})...`);
+  core.info(`Installing ifort ${version} on Windows (${inputs.arch})...`);
 
-  const cacheKey = `ifort-win32-${target.arch}-${version}`;
+  const cacheKey = `ifort-win32-validated-v1-${inputs.arch}-${version}`;
   const cachePaths = [ONEAPI_ROOT];
 
   if (!fs.existsSync(ONEAPI_ROOT)) {
@@ -83,14 +96,31 @@ export async function installWin32(target: Target): Promise<string> {
   }
 
   const cacheHit = await cache.restoreCache(cachePaths, cacheKey);
-  if (cacheHit) {
-    core.info(`Restored ifort installation from cache (${cacheHit}).`);
+  const cacheValid = cacheHit
+    ? await validateRestoredCompilerCache(
+        `ifort ${version}`,
+        [SETVARS_BAT],
+        "cmd",
+        [
+          "/D",
+          "/S",
+          "/C",
+          `call "${SETVARS_BAT}" --force >nul && ifort /what >nul`,
+        ],
+      )
+    : false;
+  if (cacheValid) {
+    core.info(
+      `Restored ifort installation from cache (${cacheHit ?? cacheKey}).`,
+    );
   } else {
+    if (cacheHit) fs.rmSync(ONEAPI_ROOT, { recursive: true, force: true });
     core.info(`Downloading ifort installer...`);
     const installerPath = await tc.downloadTool(
       release.url,
       path.join(process.env.RUNNER_TEMP ?? "C:\\Temp", `ifort-${version}.exe`),
     );
+    await verifyIntelAuthenticode(installerPath);
 
     core.info("Running silent install (this may take several minutes)...");
     await exec.exec(`"${installerPath}"`, [
@@ -104,7 +134,7 @@ export async function installWin32(target: Target): Promise<string> {
     ]);
 
     core.info("Saving installation to cache...");
-    await cache.saveCache(cachePaths, cacheKey);
+    await saveCompilerCache(cachePaths, cacheKey);
   }
 
   // Create a temporary batch file to capture the environment variables
@@ -157,22 +187,27 @@ export async function installWin32(target: Target): Promise<string> {
           .filter((p) => !p.toLowerCase().includes("git\\usr\\bin"))
           .join(";");
         core.exportVariable("PATH", filteredPath);
+        addMsvcBinFromPath(filteredPath);
       } else {
         core.exportVariable(key, val);
       }
     }
   }
 
-  core.exportVariable("FC", "ifort");
-  core.exportVariable("CC", "icl");
-  core.exportVariable("CXX", "icl");
-  core.exportVariable("FPM_FC", "ifort");
-  core.exportVariable("FPM_CC", "icl");
-  core.exportVariable("FPM_CXX", "icl");
-
   const resolvedVersion = await resolveInstalledVersion();
   core.info(`ifort ${resolvedVersion} installed successfully.`);
-  return resolvedVersion;
+  // Intel's classic C++ driver (icl) was discontinued in oneAPI 2024+ and is
+  // not installed by the Fortran-only packages used below. Use MSVC's cl,
+  // which the vcvars64 environment (initialized by the install step) puts on
+  // PATH and which ifort is designed to interoperate with for mixed builds.
+  // This mirrors how the macOS installer uses the system clang/clang++.
+  const result = {
+    version: resolvedVersion,
+    fc: "ifort",
+    cc: "cl",
+    cxx: "cl",
+  };
+  return result;
 }
 
 async function resolveInstalledVersion(): Promise<string> {
